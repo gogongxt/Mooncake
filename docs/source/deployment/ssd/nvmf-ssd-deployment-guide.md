@@ -179,6 +179,27 @@ python3 -m mooncake.mooncake_ssd_register \
 | `--password` | SSH password used to connect to target nodes. |
 | `--key-file` | SSH private key file used to connect to target nodes. |
 
+### 4.2 IPv6 and Link-local Addresses
+
+Registration detects IPv6 target addresses and stores `adrfam:IPv6` in the NoF
+endpoint. Existing IPv4 registration is unchanged. For an IPv6 link-local
+address such as `fe80::1`, specify the RDMA interface used by clients with
+`MC_NOF_LINK_LOCAL_IF`:
+
+```bash
+export MC_NOF_LINK_LOCAL_IF=ib0
+python3 -m mooncake.mooncake_ssd_register \
+    --master_server_address=192.168.65.81:50051 \
+    --spdk_target_info="ip:fe80::1 path:/home/spdk"
+```
+
+The endpoint then contains `traddr:fe80::1%ib0`. Alternatively, provide an
+already scoped address as `ip:fe80::1%ib0`. Use the same environment variable
+when unregistering, or pass the same explicit scope used during registration,
+so both operations construct the same endpoint. An unscoped link-local address
+without `MC_NOF_LINK_LOCAL_IF` is rejected because RDMA-CM cannot route it
+reliably.
+
 ## 5. Unregister the NVMe-oF SSD Pool
 
 ### 5.1 Unregister a Specific SSD

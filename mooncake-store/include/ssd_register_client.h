@@ -9,6 +9,14 @@ namespace mooncake {
 #define OPERATION_OK 0
 #define OPERATION_FAILED -1
 
+// Build the endpoint stored in the master and consumed by NoF clients.
+// Link-local IPv6 addresses must include an interface scope, either in traddr
+// or through MC_NOF_LINK_LOCAL_IF. Throws std::invalid_argument if it is
+// absent.
+std::string BuildNoFEndpoint(const std::string &nqn, size_t nsid,
+                             const std::string &traddr, size_t trsvcid,
+                             const std::string &transport_type);
+
 class NoFRegisterClient {
    public:
     NoFRegisterClient();
