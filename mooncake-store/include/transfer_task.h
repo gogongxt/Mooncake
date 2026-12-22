@@ -3,6 +3,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -20,6 +21,7 @@
 #include "replica.h"
 #include "storage_backend.h"
 #include "client_metric.h"
+#include "nof/dma_buffer_allocator.h"
 #include "nof/nvmeof_initiator.h"
 
 namespace mooncake {
@@ -452,7 +454,6 @@ class MemcpyWorkerPool {
 
 struct NofQos;
 struct NofMetric;
-struct NofScatterRead;
 
 /**
  * @brief NoF operation descriptor (byte-oriented, opaque handle)
@@ -477,11 +478,15 @@ struct NofTask {
     std::shared_ptr<std::atomic<int64_t>> io_count;
     NofQos* nof_qos;
     NofTask* nxt;
+    // A staged task is one object, not a cross-object or cross-disk stripe.
+    // The worker owns these source/destination slices until the last sub-I/O
+    // has completed and its scatter copy has finished.
+    std::shared_ptr<std::vector<Slice>> staged_slices;
+    std::shared_ptr<DmaBufferAllocator> staging_allocator;
+    void* staging_allocation = nullptr;
     // Optional metrics sink; wired by TransferSubmitter, nullptr when the
     // client has no metrics.
     NofMetric* metric = nullptr;
-    // Only for reads whose host slices split a disk block.
-    std::shared_ptr<NofScatterRead> scatter;
 
     NofTask(NofSegmentHandle* handle, void* buf, uint64_t byte_off,
             uint64_t byte_len, NofIOOp op_code,
@@ -589,6 +594,10 @@ class NofWorkerPool {
 
     void submitTask(NofTask task);
 
+    // Used by TransferSubmitter for arbitrary host-slice layouts. The direct
+    // zero-copy submit path remains unchanged for aligned objects.
+    void submitStagedTask(NofTask task, std::vector<Slice> slices);
+
    private:
     void workerThread(int work_idx);
 
@@ -603,6 +612,9 @@ class NofWorkerPool {
     std::mutex seg_mutex_;
     int seg_num = 0;
     std::map<NofSegmentHandle*, int> seg_to_worker_;
+    std::shared_ptr<DmaBufferAllocator> staging_allocator_;
+    friend class TransferSubmitter;
+    friend struct TransferSubmitterTestPeer;
 };
 
 /**
@@ -753,6 +765,9 @@ class TransferSubmitter {
     std::shared_ptr<NVMeoFInitiator> nof_initiator_;
     NofMetric* nof_metric_ = nullptr;
     std::unique_ptr<NofWorkerPool> nof_pool_;
+    bool padded_objects_ = false;
+    std::shared_ptr<DmaBufferAllocator> staging_allocator_;
+    friend struct TransferSubmitterTestPeer;
     std::unique_ptr<FilereadWorkerPool> fileread_pool_;
     bool memcpy_enabled_;
     const std::string local_hostname_;

@@ -20,6 +20,8 @@ class SpdkInitiator : public NVMeoFInitiator {
     SpdkInitiator& operator=(const SpdkInitiator&) = delete;
 
     NofSegmentHandle* OpenSegment(const std::string& transport_str) override;
+    NofSegmentHandle* OpenReadSegment(
+        const std::string& transport_str) override;
     bool ProbeSegment(const std::string& transport_str, uint32_t timeout_ms,
                       std::string* error_reason) override;
     uint32_t GetBlockSize(const NofSegmentHandle* handle) override;

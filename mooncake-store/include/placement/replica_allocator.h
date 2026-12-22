@@ -72,6 +72,10 @@ tl::expected<ResolvedPlacement, ErrorCode> ResolvePlacementRequest(
     const ReplicateConfig& config);
 
 struct RandomPlacementPolicy final {};
+// Repeats a cyclic scan of the placement entries for each object allocation.
+// The index remains the source of entry order; this policy does not expose a
+// physical-device or page-striping contract to clients.
+struct RoundRobinPlacementPolicy final {};
 struct FreeRatioFirstPlacementPolicy final {};
 
 struct PreferredOnlyPlacementPolicy final {
@@ -91,6 +95,7 @@ struct SsdFreeRatioFirstPlacementPolicy final {
 template <typename Policy>
 concept ReplicaPlacementPolicy =
     std::same_as<Policy, RandomPlacementPolicy> ||
+    std::same_as<Policy, RoundRobinPlacementPolicy> ||
     std::same_as<Policy, FreeRatioFirstPlacementPolicy> ||
     std::same_as<Policy, SsdFreeRatioFirstPlacementPolicy> ||
     std::same_as<Policy, PreferredOnlyPlacementPolicy>;
@@ -118,6 +123,7 @@ class ReplicaAllocator final {
 };
 
 extern template class ReplicaAllocator<RandomPlacementPolicy>;
+extern template class ReplicaAllocator<RoundRobinPlacementPolicy>;
 extern template class ReplicaAllocator<FreeRatioFirstPlacementPolicy>;
 extern template class ReplicaAllocator<SsdFreeRatioFirstPlacementPolicy>;
 extern template class ReplicaAllocator<PreferredOnlyPlacementPolicy>;

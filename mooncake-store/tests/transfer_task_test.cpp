@@ -5,11 +5,13 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <deque>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
@@ -24,6 +26,15 @@
 
 namespace mooncake {
 
+struct TransferSubmitterTestPeer {
+    static void SetStagingAllocator(
+        TransferSubmitter& submitter,
+        std::shared_ptr<DmaBufferAllocator> allocator) {
+        submitter.padded_objects_ = true;
+        submitter.staging_allocator_ = allocator;
+        submitter.nof_pool_->staging_allocator_ = std::move(allocator);
+    }
+};
 // Test fixture for TransferTask tests
 // TODO: Currently, this test does not cover TransferSubmitter and
 // TransferEngine integration. Will add more tests in the future.
@@ -70,6 +81,326 @@ class TransferTaskTest : public ::testing::Test {
         google::ShutdownGoogleLogging();
     }
 };
+
+namespace {
+
+class NofStagingMockInitiator final : public NVMeoFInitiator {
+   public:
+    NofSegmentHandle* OpenSegment(const std::string&) override {
+        return reinterpret_cast<NofSegmentHandle*>(&sentinel_);
+    }
+    NofSegmentHandle* OpenReadSegment(const std::string& endpoint) override {
+        ++read_opens;
+        return NVMeoFInitiator::OpenReadSegment(endpoint);
+    }
+    std::atomic<size_t> read_opens{0};
+    std::thread::id submit_thread;
+    bool reject = false;
+    bool ProbeSegment(const std::string&, uint32_t, std::string*) override {
+        return true;
+    }
+    uint32_t GetBlockSize(const NofSegmentHandle*) override { return 4096; }
+    int SubmitIO(NofSegmentHandle*, void* ptr, uint64_t offset, uint64_t size,
+                 NofIOOp op, NofIOAdaptor* adaptor) override {
+        EXPECT_EQ(reinterpret_cast<uintptr_t>(ptr) % 4096, 0u);
+        EXPECT_EQ(offset % 4096, 0u);
+        EXPECT_EQ(size % 4096, 0u);
+        std::lock_guard<std::mutex> lock(mutex_);
+        submit_thread = std::this_thread::get_id();
+        if (reject) return -1;
+        if (storage_.size() < offset + size) storage_.resize(offset + size);
+        if (op == NofIOOp::kWrite) {
+            std::memcpy(storage_.data() + offset, ptr, size);
+        } else {
+            std::memcpy(ptr, storage_.data() + offset, size);
+        }
+        pending_.push_back(adaptor);
+        return 0;
+    }
+    int64_t PollCompletion(NofSegmentHandle*, uint32_t) override {
+        std::deque<NofIOAdaptor*> callbacks;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            callbacks.swap(pending_);
+        }
+        for (auto* adaptor : callbacks) {
+            adaptor->cb(adaptor->ctx, NofIOCompletion{.success = true});
+        }
+        return callbacks.size();
+    }
+    ErrorCode RegisterMemory(void*, size_t) override { return ErrorCode::OK; }
+    ErrorCode UnregisterMemory(void*) override { return ErrorCode::OK; }
+    NofCapabilities GetCapabilities() const override { return {}; }
+
+    std::vector<uint8_t> ReadStorage(size_t offset, size_t size) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return {storage_.begin() + offset, storage_.begin() + offset + size};
+    }
+
+   private:
+    uint64_t sentinel_ = 0;
+    std::mutex mutex_;
+    std::vector<uint8_t> storage_;
+    std::deque<NofIOAdaptor*> pending_;
+};
+
+class NofOwnerAllocator final : public SystemDmaAllocator {
+   public:
+    std::thread::id owner;
+    size_t allocs = 0, frees = 0;
+    bool reject = false;
+    void* Alloc(size_t size, size_t align, int socket) override {
+        if (reject) return nullptr;
+        if (!allocs++) owner = std::this_thread::get_id();
+        EXPECT_EQ(owner, std::this_thread::get_id());
+        return SystemDmaAllocator::Alloc(size, align, socket);
+    }
+    void Free(void* ptr) override {
+        EXPECT_EQ(owner, std::this_thread::get_id());
+        ++frees;
+        SystemDmaAllocator::Free(ptr);
+    }
+};
+
+TEST(TransferTaskTest, NofReadBufferReuseAndFailure) {
+    auto initiator = std::make_shared<NofStagingMockInitiator>();
+    auto staging = std::make_shared<NofOwnerAllocator>();
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "localhost:0"), 0);
+    std::shared_ptr<StorageBackend> backend;
+    std::vector<uint8_t> data(32768, 0x5a);
+    {
+        TransferSubmitter submitter(engine, backend, engine.getLocalIpAndPort(),
+                                    nullptr, 0, initiator);
+        TransferSubmitterTestPeer::SetStagingAllocator(submitter, staging);
+        auto transfer = [&](size_t size, TransferRequest::OpCode op) {
+            Replica::Descriptor replica;
+            replica.descriptor_variant =
+                NoFDescriptor{{size, 0, "nvmeof", "mock"}};
+            std::vector<Slice> slices{{data.data(), size}};
+            auto f = submitter.submit(replica, slices, op);
+            return f ? f->get() : ErrorCode::TRANSFER_FAIL;
+        };
+        for (int i = 0; i < 4; ++i) {
+            const size_t n = 17408 + i;
+            std::fill(data.begin(), data.end(), 0x51 + i);
+            ASSERT_EQ(transfer(n, TransferRequest::WRITE), ErrorCode::OK);
+            std::fill(data.begin(), data.end(), 0xa5);
+            ASSERT_EQ(transfer(n, TransferRequest::READ), ErrorCode::OK);
+            EXPECT_TRUE(std::all_of(data.begin(), data.begin() + n,
+                                    [i](auto v) { return v == 0x51 + i; }));
+            EXPECT_TRUE(std::all_of(data.begin() + n, data.end(),
+                                    [](auto v) { return v == 0xa5; }));
+        }
+        EXPECT_EQ(staging->allocs, 5u);
+        EXPECT_EQ(staging->frees, 4u);
+        initiator->reject = true;
+        std::fill(data.begin(), data.end(), 0xb7);
+        EXPECT_EQ(transfer(17408, TransferRequest::READ),
+                  ErrorCode::TRANSFER_FAIL);
+        EXPECT_TRUE(std::all_of(data.begin(), data.end(),
+                                [](auto v) { return v == 0xb7; }));
+        EXPECT_EQ(staging->allocs, staging->frees);
+        initiator->reject = false;
+        ASSERT_EQ(transfer(17408, TransferRequest::READ), ErrorCode::OK);
+        staging->reject = true;
+        EXPECT_EQ(transfer(26112, TransferRequest::READ),
+                  ErrorCode::TRANSFER_FAIL);
+        EXPECT_EQ(staging->allocs, staging->frees);
+        staging->reject = false;
+        ASSERT_EQ(transfer(17408, TransferRequest::READ), ErrorCode::OK);
+    }
+    EXPECT_EQ(staging->allocs, staging->frees);
+}
+
+TEST(TransferTaskTest, NofStagingOwnedBySegmentWorkerUntilDrain) {
+    auto initiator = std::make_shared<NofStagingMockInitiator>();
+    auto staging = std::make_shared<NofOwnerAllocator>();
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "localhost:0"), 0);
+    std::shared_ptr<StorageBackend> backend;
+    std::vector<uint8_t> data(224640, 0x5a);
+    std::vector<Slice> slices{{data.data(), data.size()}};
+    Replica::Descriptor replica;
+    replica.descriptor_variant =
+        NoFDescriptor{{data.size(), 0, "nvmeof", "mock"}};
+    std::vector<std::optional<TransferFuture>> pending;
+    {
+        TransferSubmitter submitter(engine, backend, engine.getLocalIpAndPort(),
+                                    nullptr, 0, initiator);
+        TransferSubmitterTestPeer::SetStagingAllocator(submitter, staging);
+        auto write = [&] {
+            return submitter.submit(replica, slices, TransferRequest::WRITE);
+        };
+        staging->reject = true;
+        auto failed = write();
+        ASSERT_TRUE(failed);
+        EXPECT_EQ(failed->get(), ErrorCode::TRANSFER_FAIL);
+        EXPECT_EQ(staging->frees, 0u);
+        staging->reject = false;
+        initiator->reject = true;
+        auto rejected = write();
+        ASSERT_TRUE(rejected);
+        EXPECT_EQ(rejected->get(), ErrorCode::TRANSFER_FAIL);
+        EXPECT_EQ(staging->frees, 1u);
+        initiator->reject = false;
+        for (int i = 0; i < 64; ++i) pending.push_back(write());
+    }
+    for (auto& f : pending) {
+        ASSERT_TRUE(f && f->isReady());
+        EXPECT_EQ(f->get(), ErrorCode::OK);
+    }
+    EXPECT_EQ(staging->allocs, 65u);
+    EXPECT_EQ(staging->allocs, staging->frees);
+    EXPECT_EQ(staging->owner, initiator->submit_thread);
+    EXPECT_NE(staging->owner, std::this_thread::get_id());
+}
+
+TEST(TransferTaskTest, NofAlignedBufferRetainsZeroCopyRuns) {
+    auto initiator = std::make_shared<NofStagingMockInitiator>();
+    auto staging = std::make_shared<SystemDmaAllocator>();
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "localhost:0"), 0);
+    std::shared_ptr<StorageBackend> backend;
+    TransferSubmitter submitter(engine, backend, engine.getLocalIpAndPort(),
+                                nullptr, 0, initiator);
+    TransferSubmitterTestPeer::SetStagingAllocator(submitter, staging);
+    auto* data = static_cast<uint8_t*>(aligned_alloc(4096, 8192));
+    ASSERT_NE(data, nullptr);
+    std::memset(data, 0x5a, 8192);
+    std::vector<Slice> slices{{data, 4096}, {data + 4096, 4096}};
+    Replica::Descriptor replica;
+    replica.descriptor_variant = NoFDescriptor{{8192, 0, "nvmeof", "mock"}};
+    auto write = submitter.submit(replica, slices, TransferRequest::WRITE);
+    ASSERT_TRUE(write.has_value());
+    ASSERT_EQ(write->get(), ErrorCode::OK);
+    auto read = submitter.submit(replica, slices, TransferRequest::READ);
+    ASSERT_TRUE(read.has_value());
+    ASSERT_EQ(read->get(), ErrorCode::OK);
+    free(data);
+}
+
+TEST(TransferTaskTest, NofStagingCompletesAllObjectsUnderConcurrency) {
+    auto initiator = std::make_shared<NofStagingMockInitiator>();
+    auto staging = std::make_shared<SystemDmaAllocator>();
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "localhost:0"), 0);
+    std::shared_ptr<StorageBackend> backend;
+    TransferSubmitter submitter(engine, backend, engine.getLocalIpAndPort(),
+                                nullptr, 0, initiator);
+    TransferSubmitterTestPeer::SetStagingAllocator(submitter, staging);
+    std::vector<std::vector<uint8_t>> inputs(24);
+    std::vector<std::vector<uint8_t>> outputs(24);
+    std::vector<Replica::Descriptor> replicas(24);
+    std::vector<std::optional<TransferFuture>> writes;
+    uintptr_t offset = 0;
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        const size_t size = 149760 + (i % 3) * 2048;
+        inputs[i].resize(size);
+        outputs[i].resize(size, 0xcc);
+        for (size_t j = 0; j < size; ++j) inputs[i][j] = (i * 19 + j) & 0xff;
+        replicas[i].descriptor_variant =
+            NoFDescriptor{{size, offset, "nvmeof", "mock"}};
+        offset += (size + 4095) / 4096 * 4096;
+        std::vector<Slice> slices{{inputs[i].data(), 137},
+                                  {inputs[i].data() + 137, size - 137}};
+        auto future =
+            submitter.submit(replicas[i], slices, TransferRequest::WRITE);
+        ASSERT_TRUE(future);
+        writes.push_back(std::move(future));
+    }
+    for (auto& future : writes) ASSERT_EQ(future->get(), ErrorCode::OK);
+    EXPECT_EQ(initiator->read_opens.load(), 0u);
+    std::vector<std::optional<TransferFuture>> reads;
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        std::vector<Slice> slices{
+            {outputs[i].data(), 137},
+            {outputs[i].data() + 137, inputs[i].size() - 137}};
+        auto future =
+            submitter.submit(replicas[i], slices, TransferRequest::READ);
+        ASSERT_TRUE(future);
+        reads.push_back(std::move(future));
+    }
+    for (auto& future : reads) ASSERT_EQ(future->get(), ErrorCode::OK);
+    EXPECT_EQ(initiator->read_opens.load(), inputs.size());
+    EXPECT_EQ(inputs, outputs);
+}
+
+TEST(TransferTaskTest, NofStagingFailsCleanlyWithoutDmaBuffer) {
+    auto initiator = std::make_shared<NofStagingMockInitiator>();
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "localhost:0"), 0);
+    std::shared_ptr<StorageBackend> backend;
+    TransferSubmitter submitter(engine, backend, engine.getLocalIpAndPort(),
+                                nullptr, 0, initiator);
+    TransferSubmitterTestPeer::SetStagingAllocator(submitter, nullptr);
+    std::vector<uint8_t> input(149760, 0x5a);
+    std::vector<Slice> slices{{input.data(), input.size()}};
+    Replica::Descriptor replica;
+    replica.descriptor_variant =
+        NoFDescriptor{{input.size(), 0, "nvmeof", "mock"}};
+    auto write = submitter.submit(replica, slices, TransferRequest::WRITE);
+    ASSERT_TRUE(write);
+    EXPECT_EQ(write->get(), ErrorCode::TRANSFER_FAIL);
+}
+
+TEST(TransferTaskTest, NofStagingHandlesCompactNoncontiguousPages) {
+    auto initiator = std::make_shared<NofStagingMockInitiator>();
+    auto staging = std::make_shared<SystemDmaAllocator>();
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "localhost:0"), 0);
+    std::shared_ptr<StorageBackend> backend;
+    TransferSubmitter submitter(engine, backend, engine.getLocalIpAndPort(),
+                                nullptr, 0, initiator);
+    TransferSubmitterTestPeer::SetStagingAllocator(submitter, staging);
+
+    uintptr_t device_offset = 0;
+    for (const size_t size :
+         {size_t{149760}, size_t{17408}, size_t{224640}, size_t{26112}}) {
+        std::vector<uint8_t> first(size / 3 + 1, 0x5a);
+        std::vector<uint8_t> second(size - first.size(), 0xa5);
+        for (size_t i = 0; i < first.size(); ++i) first[i] = i * 17 + size;
+        for (size_t i = 0; i < second.size(); ++i) second[i] = i * 31 + size;
+        std::vector<Slice> source{{first.data(), first.size()},
+                                  {second.data(), second.size()}};
+        Replica::Descriptor replica;
+        NoFDescriptor nof;
+        nof.buffer_descriptor = {size, device_offset, "nvmeof", "mock"};
+        replica.descriptor_variant = nof;
+        auto write = submitter.submit(replica, source, TransferRequest::WRITE);
+        ASSERT_TRUE(write.has_value());
+        ASSERT_EQ(write->get(), ErrorCode::OK);
+
+        const size_t reserved = (size + 4095) / 4096 * 4096;
+        auto stored = initiator->ReadStorage(device_offset, reserved);
+        ASSERT_EQ(stored.size(), reserved);
+        EXPECT_TRUE(std::all_of(stored.begin() + size, stored.end(),
+                                [](uint8_t byte) { return byte == 0; }));
+        for (size_t i = 0; i < size; ++i) {
+            const auto& buffer = i < first.size() ? first : second;
+            const size_t index = i < first.size() ? i : i - first.size();
+            ASSERT_EQ(stored[i], buffer[index]) << "offset=" << i;
+        }
+
+        std::vector<uint8_t> out_first(first.size(), 0xcc);
+        std::vector<uint8_t> out_second(second.size(), 0xcc);
+        std::vector<Slice> destination{{out_first.data(), out_first.size()},
+                                       {out_second.data(), out_second.size()}};
+        auto read =
+            submitter.submit(replica, destination, TransferRequest::READ);
+        ASSERT_TRUE(read.has_value());
+        ASSERT_EQ(read->get(), ErrorCode::OK);
+        EXPECT_EQ(out_first, first);
+        EXPECT_EQ(out_second, second);
+        auto bad_length = destination;
+        bad_length.back().size -= 1;
+        EXPECT_FALSE(
+            submitter.submit(replica, bad_length, TransferRequest::READ));
+        device_offset += reserved;
+    }
+}
+
+}  // namespace
 
 TEST(TransferIntentTest, UsesStableNamedValues) {
     EXPECT_EQ(static_cast<int>(TransferIntent::kUnspecified),

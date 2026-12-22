@@ -24,6 +24,7 @@
 #include <new>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -51,6 +52,7 @@
 #include "config/cxl_segment_config.h"
 #include "config/egm_store_pool_config.h"
 #include "config/hugepage_config.h"
+#include "config/nof_worker_pool_config.h"
 #include "integer_parser.h"
 #include "mutex.h"
 #include "rpc_helper.h"
@@ -1046,6 +1048,18 @@ void RealClient::SetTeUnregisterHookForTesting(
     TeUnregisterHookForTestingSlot() = std::move(hook);
 }
 
+bool ShouldRegisterClientLocalBuffer(size_t local_buffer_size,
+                                     const std::string &protocol,
+                                     size_t global_segment_size,
+                                     bool nof_enabled,
+                                     bool enable_ssd_offload) {
+    // A no-segment client without file offload only stages NoF I/O. Its SPDK
+    // DMA pool must not become a TE MR; explicit user buffers still use the
+    // normal dual TE/NoF registration path.
+    return local_buffer_size > 0 && protocol != "cxl" &&
+           !(global_segment_size == 0 && nof_enabled && !enable_ssd_offload);
+}
+
 tl::expected<void, ErrorCode> RealClient::setup_internal(
     const std::string &local_hostname, const std::string &metadata_server,
     size_t global_segment_size, size_t local_buffer_size,
@@ -1304,7 +1318,18 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                       "hugepage/SPDK environment)";
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
-    if (local_buffer_size > 0 && protocol != "cxl") {
+    // A client without a local segment can still read remote memory replicas.
+    // Only omit the TE MR when the caller explicitly opts out of those reads.
+    const bool staging_only = nof_runtime_.initiator &&
+                              NoFWorkerPoolConfig::AtFirstUse().staging_only;
+    const bool register_local_buffer = ShouldRegisterClientLocalBuffer(
+        local_buffer_size, protocol, global_segment_size, staging_only,
+        enable_ssd_offload);
+    if (staging_only && !register_local_buffer) {
+        LOG(INFO) << "Skip TE registration of NoF-only staging memory; "
+                     "explicit user buffers remain RDMA-registered";
+    }
+    if (register_local_buffer) {
         LOG(INFO) << "Registering local memory: " << local_buffer_size
                   << " bytes";
         auto result = client_->RegisterLocalMemory(
@@ -2087,7 +2112,7 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
             }
         }
         if (client_buffer_allocator_ && client_buffer_allocator_->size() > 0 &&
-            protocol != "cxl") {
+            protocol != "cxl" && local_buffer_region_.has_value()) {
             auto unregister_result = client_->unregisterLocalMemory(
                 client_buffer_allocator_->getBase(), true);
             if (!unregister_result) {
@@ -6271,27 +6296,18 @@ std::vector<tl::expected<void, ErrorCode>> RealClient::batch_put_from_internal(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
 
-    std::unordered_map<std::string, std::vector<mooncake::Slice>> all_slices;
-
-    // Create slices from user buffers
-    for (size_t i = 0; i < keys.size(); ++i) {
-        const std::string &key = keys[i];
-        void *buffer = buffers[i];
-        size_t size = sizes[i];
-
-        all_slices[key] = split_into_slices(buffer, size);
-    }
-
-    std::vector<std::vector<mooncake::Slice>> ordered_batched_slices;
-    ordered_batched_slices.reserve(keys.size());
-    for (const auto &key : keys) {
-        auto it = all_slices.find(key);
-        if (it != all_slices.end()) {
-            ordered_batched_slices.emplace_back(it->second);
+    // Repeated keys historically use the last supplied buffer for every
+    // occurrence, including its length. Keep the RPC order unchanged.
+    std::unordered_map<std::string_view, size_t> last;
+    last.reserve(keys.size());
+    std::vector<std::vector<Slice>> ordered_batched_slices(keys.size());
+    for (size_t i = keys.size(); i != 0;) {
+        --i;
+        const auto [it, inserted] = last.try_emplace(keys[i], i);
+        if (inserted) {
+            ordered_batched_slices[i] = split_into_slices(buffers[i], sizes[i]);
         } else {
-            LOG(ERROR) << "Missing slices for key: " << key;
-            return std::vector<tl::expected<void, ErrorCode>>(
-                keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+            ordered_batched_slices[i] = ordered_batched_slices[it->second];
         }
     }
 
@@ -7264,10 +7280,9 @@ RealClient::batch_get_into_internal(
 
     // Process each key individually and prepare for batch transfer
     struct ValidKeyInfo {
-        std::string key;
+        const std::string &key;
         size_t original_index;
-        QueryResult query_result;
-        std::vector<Slice> slices;
+        const Replica::Descriptor &replica;
         uint64_t total_size;
     };
     struct ValidLocalDiskKeyInfo {
@@ -7332,7 +7347,7 @@ RealClient::batch_get_into_internal(
         }
 
         // Calculate required buffer size
-        const auto replica = *best_replica;
+        const auto &replica = *best_replica;
         uint64_t total_size = calculate_total_size(replica);
 
         // Validate buffer capacity
@@ -7396,14 +7411,7 @@ RealClient::batch_get_into_internal(
         }
         // MEMORY / NOF: RDMA directly to user buffer. DFS into host memory:
         // the fs adapter reads directly to user buffer.
-        std::vector<Slice> key_slices;
-        allocateSlices(key_slices, replica, buffers[i]);
-        valid_operations.push_back(
-            {.key = key,
-             .original_index = i,
-             .query_result = FilterQueryResult(query_result_values, replica),
-             .slices = std::move(key_slices),
-             .total_size = total_size});
+        valid_operations.push_back({key, i, replica, total_size});
 
         // Set success result (actual bytes transferred)
         results[i] = static_cast<int64_t>(total_size);
@@ -7427,11 +7435,18 @@ RealClient::batch_get_into_internal(
     // one destination. Transfer each unique key once (first occurrence as
     // primary) and fan the verified bytes out to duplicate buffers locally.
     const auto dedup = PlanDuplicateKeys(valid_operations);
+    batch_slices.reserve(dedup.primaries.size());
     for (const size_t op_idx : dedup.primaries) {
         const auto &op = valid_operations[op_idx];
+        const auto &qr = query_results[op.original_index].value();
         batch_keys.push_back(op.key);
-        batch_query_results.push_back(op.query_result);
-        batch_slices[op.key] = op.slices;
+        if (qr.replicas.size() == 1) {
+            batch_query_results.emplace_back(qr);
+        } else {
+            batch_query_results.emplace_back(FilterQueryResult(qr, op.replica));
+        }
+        allocateSlices(batch_slices[op.key], op.replica,
+                       buffers[op.original_index]);
     }
     if (!valid_operations.empty()) {
         // Execute batch transfer
@@ -7460,10 +7475,12 @@ RealClient::batch_get_into_internal(
                 .key = dup_op.key,
                 .dup_bytes = dup_op.total_size,
                 .primary_bytes = primary_op.total_size,
-                .copy = [dst = dup_op.slices, src = primary_op.slices,
+                .copy = [dst = buffers[dup_op.original_index],
+                         src = buffers[primary_op.original_index],
                          size = dup_op.total_size, key = dup_op.key]() {
-                    return CopySlicesMaybeDevice(
-                        dst, src, size, "duplicate fan-out, key: " + key);
+                    if (!size) return tl::expected<void, ErrorCode>{};
+                    return CopyMaybeDevice(dst, src, size,
+                                           "duplicate fan-out, key: " + key);
                 }});
         }
         FanOutDuplicates(dup_jobs, results);

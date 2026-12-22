@@ -311,6 +311,31 @@ TEST(MasterServiceConfigTest, EvictionWorkerThreadsPropagates) {
     EXPECT_EQ(8u, MasterServiceConfig(from_supervisor).eviction_worker_threads);
 }
 
+TEST(MasterServiceConfigTest, NoFRoundRobinPropagates) {
+    EXPECT_FALSE(MasterConfig{}.nof_round_robin);
+    EXPECT_FALSE(MasterServiceConfig{}.nof_round_robin);
+    EXPECT_TRUE(MasterServiceConfig::builder()
+                    .set_nof_round_robin(true)
+                    .build()
+                    .nof_round_robin);
+
+    MasterConfig master_config{};
+    master_config.nof_round_robin = true;
+    const WrappedMasterServiceConfig from_master(master_config, 1);
+    const MasterServiceSupervisorConfig supervisor_config(master_config);
+    const WrappedMasterServiceConfig from_supervisor(supervisor_config, 1);
+
+    EXPECT_TRUE(supervisor_config.nof_round_robin);
+    EXPECT_TRUE(from_master.nof_round_robin);
+    EXPECT_TRUE(from_supervisor.nof_round_robin);
+    EXPECT_TRUE(MasterServiceConfig(from_master).nof_round_robin);
+    EXPECT_TRUE(MasterServiceConfig(from_supervisor).nof_round_robin);
+    EXPECT_TRUE(InProcMasterConfigBuilder()
+                    .set_nof_round_robin(true)
+                    .build()
+                    .nof_round_robin.value());
+}
+
 TEST(MasterServiceConfigTest, OffloadOrderedBucketsPropagates) {
     EXPECT_FALSE(MasterConfig{}.offload_ordered_buckets);
     EXPECT_FALSE(MasterServiceConfig{}.offload_config.offload_ordered_buckets);

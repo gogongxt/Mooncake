@@ -83,14 +83,104 @@ static int CountNofQueuedTasks(const mooncake::NofTask* head) {
     return count;
 }
 
-struct NofScatterRead {
-    struct Deleter {
-        std::shared_ptr<DmaBufferAllocator> allocator;
-        void operator()(void* ptr) const { allocator->Free(ptr); }
+// A segment worker submits and polls its own qpairs. Recycle only after
+// every completion and the logical scatter, never during an outstanding DMA.
+class NofReadBuffers {
+   public:
+    ~NofReadBuffers() { Clear(); }
+
+    void* Take(mooncake::NofTask& task, int socket) {
+        if (owner_.get() == task.staging_allocator.get() &&
+            task.nof_qos->block_size <= 4096) {
+            for (size_t i = count_; i != 0; --i) {
+                const auto slot = slots_[i - 1];
+                if (slot.size == task.byte_length) {
+                    slots_[i - 1] = slots_[--count_];
+                    bytes_ -= slot.size;
+                    return slot.ptr;
+                }
+            }
+        }
+        auto* ptr = task.staging_allocator->Alloc(
+            task.byte_length,
+            std::max<uint32_t>(4096, task.nof_qos->block_size), socket);
+        if (!ptr && count_) {
+            Clear();
+            ptr = task.staging_allocator->Alloc(
+                task.byte_length,
+                std::max<uint32_t>(4096, task.nof_qos->block_size), socket);
+        }
+        return ptr;
+    }
+
+    bool Keep(const mooncake::NofTask& task) {
+        if (task.nof_qos->block_size > 4096 || count_ == kSlots ||
+            task.byte_length > kMaxBytes - bytes_) {
+            return false;
+        }
+        if (!count_) owner_ = task.staging_allocator;
+        if (owner_.get() != task.staging_allocator.get()) return false;
+        slots_[count_++] = {task.staging_allocation, task.byte_length};
+        bytes_ += task.byte_length;
+        return true;
+    }
+
+   private:
+    void Clear() {
+        while (count_) owner_->Free(slots_[--count_].ptr);
+        bytes_ = 0;
+        owner_.reset();
+    }
+    static constexpr size_t kMaxBytes = 8ULL << 20;
+    static constexpr size_t kSlots = 64;
+    struct Slot {
+        void* ptr;
+        uint64_t size;
     };
-    std::vector<Slice> targets;
-    std::unique_ptr<void, Deleter> buffer;
+    Slot slots_[kSlots];
+    size_t count_ = 0;
+    size_t bytes_ = 0;
+    std::shared_ptr<mooncake::DmaBufferAllocator> owner_;
 };
+
+static thread_local NofReadBuffers nof_read_buffers;
+
+static void ReleaseNofStaging(mooncake::NofTask& task) {
+    if (task.staging_allocation && task.staging_allocator) {
+        if (task.op != mooncake::NofIOOp::kRead || task.failed ||
+            !nof_read_buffers.Keep(task)) {
+            task.staging_allocator->Free(task.staging_allocation);
+        }
+        task.staging_allocation = nullptr;
+    }
+}
+
+// Called on the segment worker only after QoS admits the first sub-I/O.
+// A partial submission must reuse its allocation until all DMA has drained.
+static bool PrepareNofStaging(mooncake::NofTask& task, int socket) {
+    task.staging_allocation =
+        task.op == mooncake::NofIOOp::kRead
+            ? nof_read_buffers.Take(task, socket)
+            : task.staging_allocator->Alloc(
+                  task.byte_length,
+                  std::max<uint32_t>(4096, task.nof_qos->block_size), socket);
+    if (!task.staging_allocation) {
+        LOG(ERROR) << "NoF staging allocation failed, bytes="
+                   << task.byte_length;
+        return false;
+    }
+    task.ptr = task.staging_allocation;
+    if (task.op == mooncake::NofIOOp::kWrite) {
+        auto* out = static_cast<char*>(task.ptr);
+        size_t copied = 0;
+        for (const auto& slice : *task.staged_slices) {
+            std::memcpy(out + copied, slice.ptr, slice.size);
+            copied += slice.size;
+        }
+        std::memset(out + copied, 0, task.byte_length - copied);
+    }
+    return true;
+}
 
 // Report into NofOperationState exactly once per NofTask, and destroy the task
 // at the same moment. While a task is on the QoS chain the worker still owns
@@ -105,13 +195,18 @@ static inline void NofTaskCompletion(mooncake::NofTask* task) {
     if (task->remaining_bytes != 0 || task->outstanding_sub_io != 0) {
         return;
     }
-    if (task->scatter && !task->failed) {
-        // Never publish a partial read, even if earlier chunks succeeded.
-        auto* src = static_cast<const char*>(task->ptr);
-        for (const auto& target : task->scatter->targets) {
-            std::memcpy(target.ptr, src, target.size);
-            src += target.size;
+    if (task->staged_slices) {
+        // The single segment worker runs this after polling every outstanding
+        // DMA. Never expose the padded tail to the caller's logical object.
+        if (!task->failed && task->op == mooncake::NofIOOp::kRead) {
+            size_t copied = 0;
+            const auto* source = static_cast<const char*>(task->ptr);
+            for (const auto& slice : *task->staged_slices) {
+                std::memcpy(slice.ptr, source + copied, slice.size);
+                copied += slice.size;
+            }
         }
+        ReleaseNofStaging(*task);
     }
     task->state->set_completed(task->failed ? mooncake::ErrorCode::TRANSFER_FAIL
                                             : mooncake::ErrorCode::OK,
@@ -414,15 +509,20 @@ NofWorkerPool::~NofWorkerPool() {
     VLOG(1) << "NofWorkerPool destroyed";
 }
 
+void NofWorkerPool::submitStagedTask(NofTask task, std::vector<Slice> slices) {
+    if (!staging_allocator_) {
+        task.state->set_completed(ErrorCode::TRANSFER_FAIL);
+        return;
+    }
+    task.staging_allocator = staging_allocator_;
+    task.staged_slices =
+        std::make_shared<std::vector<Slice>>(std::move(slices));
+    submitTask(std::move(task));
+}
+
 void NofWorkerPool::submitTask(NofTask task) {
     if (!task.state) {
         LOG(ERROR) << "Attempting to submit nof task without state";
-        return;
-    }
-
-    if (shutdown_.load()) {
-        LOG(WARNING) << "Attempting to submit task to shutdown NofWorkerPool";
-        task.state->set_completed(ErrorCode::TRANSFER_FAIL);
         return;
     }
 
@@ -451,6 +551,10 @@ void NofWorkerPool::submitTask(NofTask task) {
 
     {
         std::lock_guard<std::mutex> lock(queue_mutex_[worker_idx]);
+        if (shutdown_.load()) {
+            task.state->set_completed(ErrorCode::TRANSFER_FAIL);
+            return;
+        }
         task_queue_[worker_idx].push(std::move(task));
     }
     queue_cv_[worker_idx].notify_one();
@@ -500,7 +604,6 @@ void NofWorkerPool::workerThread(int work_idx) {
     std::map<NofSegmentHandle*, std::unique_ptr<NofQos>> seg_to_qos;
     std::stack<NofSubTask*> sub_task_pool;
     std::vector<NofSubTask*> sub_task_chunks;
-    std::shared_ptr<DmaBufferAllocator> read_allocator;
     auto& task_queue = task_queue_[work_idx];
     auto& queue_cv = queue_cv_[work_idx];
     auto& queue_mutex = queue_mutex_[work_idx];
@@ -511,17 +614,14 @@ void NofWorkerPool::workerThread(int work_idx) {
     (void)CheckSubTaskPool(sub_task_pool, sub_task_chunks, work_idx);
 
     while (true) {
-        // Wait for task or shutdown signal
         {
             std::unique_lock<std::mutex> lock(queue_mutex);
-            queue_cv.wait(lock, [this, &task_queue, &total_outstanding_io,
-                                 &seg_to_qos] {
+            queue_cv.wait(lock, [&] {
                 return shutdown_.load() || !task_queue.empty() ||
                        total_outstanding_io->load(std::memory_order_acquire) !=
                            0 ||
                        HasBufferedTask(seg_to_qos);
             });
-
             if (shutdown_.load() && task_queue.empty() &&
                 total_outstanding_io->load(std::memory_order_acquire) == 0 &&
                 !HasBufferedTask(seg_to_qos)) {
@@ -595,27 +695,10 @@ void NofWorkerPool::workerThread(int work_idx) {
                                    nof_qos->inflight_blocks[i];
                 while (nof_qos->head[i] && avail_blocks > 0) {
                     NofTask* task = nof_qos->head[i];
-                    // Wait for I/O credit before consuming DMA memory.
-                    if (task->scatter && !task->ptr) {
-                        if (!read_allocator) {
-                            read_allocator =
-                                CreateNofReadAllocator(*initiator_);
-                        }
-                        if (read_allocator) {
-                            auto& buffer = task->scatter->buffer;
-                            buffer.get_deleter().allocator = read_allocator;
-                            buffer.reset(read_allocator->Alloc(
-                                task->byte_length, block_size,
-                                numa_socket_id_));
-                            task->ptr = buffer.get();
-                        }
-                        if (!task->ptr) {
-                            LOG(ERROR)
-                                << "NoF scatter read allocation failed, bytes="
-                                << task->byte_length;
-                            task->failed = true;
-                            task->remaining_bytes = 0;
-                        }
+                    if (task->staged_slices && !task->staging_allocation &&
+                        !PrepareNofStaging(*task, numa_socket_id_)) {
+                        task->failed = true;
+                        task->remaining_bytes = 0;
                     }
                     NofSubTask* sub_task;
                     while (task->remaining_bytes > 0 && avail_blocks > 0) {
@@ -1253,6 +1336,9 @@ TransferSubmitter::TransferSubmitter(
     if (nof_initiator_) {
         nof_pool_ =
             std::make_unique<NofWorkerPool>(nof_initiator_, numa_socket_id);
+        padded_objects_ = NoFWorkerPoolConfig::AtFirstUse().padded_objects;
+        staging_allocator_ = CreateNofReadAllocator(*nof_initiator_);
+        nof_pool_->staging_allocator_ = staging_allocator_;
     }
 
     VLOG(1) << "TransferSubmitter initialized with memcpy_enabled="
@@ -2208,7 +2294,9 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
     }
 
     NofSegmentHandle* seg_handle =
-        nof_initiator_->OpenSegment(handle.transport_endpoint_);
+        op_code == TransferRequest::READ
+            ? nof_initiator_->OpenReadSegment(handle.transport_endpoint_)
+            : nof_initiator_->OpenSegment(handle.transport_endpoint_);
     if (!seg_handle) {
         LOG(ERROR) << "Failed to open NoF segment endpoint="
                    << handle.transport_endpoint_;
@@ -2240,12 +2328,16 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
                                      [block_size](const Slice& run) {
                                          return run.size % block_size != 0;
                                      });
+    // Only a matching master reserves the final block exclusively. Never
+    // round writes against a legacy or partial-object descriptor.
+    const bool padded = padded_objects_ && block_size == 4096;
+    bool stage = scatter;
     uint64_t total_size = 0;
     for (size_t i = 0; i < runs.size(); ++i) {
         const auto& run = runs[i];
-        if (!scatter &&
-            (run.size % block_size != 0 ||
-             reinterpret_cast<std::uintptr_t>(run.ptr) % ptr_alignment != 0)) {
+        stage |= run.size % block_size != 0 ||
+                 reinterpret_cast<std::uintptr_t>(run.ptr) % ptr_alignment != 0;
+        if (stage && !padded && !scatter) {
             LOG(ERROR) << "NoF run " << i << "/" << runs.size()
                        << " ptr=" << run.ptr << ", size=" << run.size
                        << " is not aligned to block size " << block_size
@@ -2259,6 +2351,7 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
         total_size += run.size;
     }
     if (total_size == 0 || handle.size_ < total_size ||
+        (padded && total_size != handle.size_) ||
         total_size >
             std::numeric_limits<uint64_t>::max() - handle.buffer_address_) {
         LOG(ERROR) << "Invalid NoF request endpoint="
@@ -2271,36 +2364,35 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
     const NofIOOp op =
         (op_code == TransferRequest::READ) ? NofIOOp::kRead : NofIOOp::kWrite;
     auto state = std::make_shared<NofOperationState>();
-    if (scatter) {
-        // No padding or speculative reads outside the object. The worker
-        // splits the aligned staging buffer at registration page boundaries.
-        if (total_size % block_size || block_size < sizeof(void*) ||
-            kNofRegisterPageBytes % block_size || block_size % ptr_alignment) {
-            LOG(ERROR) << "Invalid NoF scatter read size=" << total_size
+    if (stage) {
+        const auto padding =
+            (block_size - total_size % block_size) % block_size;
+        if ((!padded && padding) ||
+            padding > std::numeric_limits<uint64_t>::max() -
+                          handle.buffer_address_ - total_size ||
+            block_size < sizeof(void*) || kNofRegisterPageBytes % block_size ||
+            block_size % ptr_alignment) {
+            LOG(ERROR) << "Invalid NoF staged request size=" << total_size
                        << " block_size=" << block_size;
             return std::nullopt;
         }
         auto devices = device::GetAcceleratorRegistry().RuntimeAccelerators();
         for (const auto& run : runs) {
             if (devices.FindDeviceForPointer(run.ptr)) {
-                LOG(ERROR) << "NoF scatter read requires host buffers";
+                LOG(ERROR) << "NoF staging requires host buffers";
                 return std::nullopt;
             }
         }
-        NofTask task(seg_handle, nullptr, handle.buffer_address_, total_size,
-                     op, state);
+        NofTask task(seg_handle, nullptr, handle.buffer_address_,
+                     total_size + padding, op, state);
         task.metric = nof_metric_;
-        task.scatter = std::make_shared<NofScatterRead>();
-        task.scatter->targets = std::move(*coalesced);
-        nof_pool_->submitTask(std::move(task));
+        nof_pool_->submitStagedTask(std::move(task), std::move(*coalesced));
         return TransferFuture(state);
     }
     state->set_pending_tasks(static_cast<int>(runs.size()));
-
     // Runs land back to back from buffer_address_, so run i goes to
     // buffer_address_ + sum(sizes[0..i-1]) -- the same remote layout a single
-    // concatenated DMA would have produced. Every run size is a multiple of
-    // block_size, so each derived remote offset stays block-aligned.
+    // concatenated DMA would have produced.
     uint64_t byte_offset = handle.buffer_address_;
     for (const auto& run : runs) {
         NofTask task(seg_handle, run.ptr, byte_offset, run.size, op, state);

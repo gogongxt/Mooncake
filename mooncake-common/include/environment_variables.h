@@ -284,6 +284,8 @@ struct FilereadWorkerPoolEnvironmentVariables {
 struct NoFWorkerPoolEnvironmentVariables {
     // Preserve the raw value in invalid-value warnings.
     MC_DEFINE_ENV_VAR(std::string, MC_NOF_WORKERS);
+    MC_DEFINE_ENV_VAR(bool, MC_NOF_PADDED_OBJECTS);
+    MC_DEFINE_ENV_VAR(bool, MC_NOF_STAGING_ONLY);
 };
 
 struct NoFRegisterEnvironmentVariables {

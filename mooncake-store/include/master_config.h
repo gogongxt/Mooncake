@@ -126,6 +126,8 @@ struct MasterConfig {
     uint32_t eviction_worker_threads = DEFAULT_EVICTION_WORKER_THREADS;
     double nof_eviction_ratio;
     double nof_eviction_high_watermark_ratio;
+    // Cycle whole objects across NoF segments instead of random placement.
+    bool nof_round_robin = false;
     int64_t client_active_ttl_sec;
     int64_t client_suspicion_ttl_sec;
     int64_t nof_heartbeat_interval_sec;
@@ -288,6 +290,7 @@ class MasterServiceSupervisorConfig {
     double tenant_eviction_high_watermark_ratio =
         DEFAULT_TENANT_EVICTION_HIGH_WATERMARK_RATIO;
     uint32_t eviction_worker_threads = DEFAULT_EVICTION_WORKER_THREADS;
+    bool nof_round_robin = false;
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
     uint64_t weight_migration_max_members_per_round =
         DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
@@ -410,6 +413,7 @@ class MasterServiceSupervisorConfig {
         nof_eviction_ratio = config.nof_eviction_ratio;
         nof_eviction_high_watermark_ratio =
             config.nof_eviction_high_watermark_ratio;
+        nof_round_robin = config.nof_round_robin;
         client_active_ttl_sec = config.client_active_ttl_sec;
         client_suspicion_ttl_sec = config.client_suspicion_ttl_sec;
         nof_heartbeat_interval_sec = config.nof_heartbeat_interval_sec;
@@ -634,6 +638,7 @@ class WrappedMasterServiceConfig {
     double nof_eviction_ratio = DEFAULT_NOF_EVICTION_RATIO;
     double nof_eviction_high_watermark_ratio =
         DEFAULT_NOF_EVICTION_HIGH_WATERMARK_RATIO;
+    bool nof_round_robin = false;
     ViewVersionId view_version = 0;
     int64_t client_active_ttl_sec = DEFAULT_CLIENT_LIVE_TTL_SEC;
     int64_t client_suspicion_ttl_sec = DEFAULT_CLIENT_SUSPICION_TTL_SEC;
@@ -743,6 +748,7 @@ class WrappedMasterServiceConfig {
         nof_eviction_ratio = config.nof_eviction_ratio;
         nof_eviction_high_watermark_ratio =
             config.nof_eviction_high_watermark_ratio;
+        nof_round_robin = config.nof_round_robin;
         view_version = view_version_param;
         client_active_ttl_sec = config.client_active_ttl_sec;
         client_suspicion_ttl_sec = config.client_suspicion_ttl_sec;
@@ -885,6 +891,7 @@ class WrappedMasterServiceConfig {
         nof_eviction_ratio = config.nof_eviction_ratio;
         nof_eviction_high_watermark_ratio =
             config.nof_eviction_high_watermark_ratio;
+        nof_round_robin = config.nof_round_robin;
         view_version = view_version_param;
         client_active_ttl_sec = config.client_active_ttl_sec;
         client_suspicion_ttl_sec = config.client_suspicion_ttl_sec;
@@ -998,6 +1005,7 @@ class MasterServiceConfigBuilder {
     double nof_eviction_ratio_ = DEFAULT_NOF_EVICTION_RATIO;
     double nof_eviction_high_watermark_ratio_ =
         DEFAULT_NOF_EVICTION_HIGH_WATERMARK_RATIO;
+    bool nof_round_robin_ = false;
     ViewVersionId view_version_ = 0;
     int64_t client_active_ttl_sec_ = DEFAULT_CLIENT_LIVE_TTL_SEC;
     bool client_active_ttl_explicitly_set_ = false;
@@ -1124,6 +1132,11 @@ class MasterServiceConfigBuilder {
     MasterServiceConfigBuilder& set_nof_eviction_high_watermark_ratio(
         double ratio) {
         nof_eviction_high_watermark_ratio_ = ratio;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_nof_round_robin(bool enabled) {
+        nof_round_robin_ = enabled;
         return *this;
     }
 
@@ -1411,6 +1424,7 @@ class MasterServiceConfig {
     double nof_eviction_ratio = DEFAULT_NOF_EVICTION_RATIO;
     double nof_eviction_high_watermark_ratio =
         DEFAULT_NOF_EVICTION_HIGH_WATERMARK_RATIO;
+    bool nof_round_robin = false;
     // Zero denotes a directly constructed, supervisor-unmanaged service;
     // HA supervisor serving paths always inject the acquired non-zero view.
     ViewVersionId view_version = 0;
@@ -1512,6 +1526,7 @@ class MasterServiceConfig {
         nof_eviction_ratio = config.nof_eviction_ratio;
         nof_eviction_high_watermark_ratio =
             config.nof_eviction_high_watermark_ratio;
+        nof_round_robin = config.nof_round_robin;
         view_version = config.view_version;
         client_active_ttl_sec = config.client_active_ttl_sec;
         client_suspicion_ttl_sec = config.client_suspicion_ttl_sec;
@@ -1637,6 +1652,7 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
     config.nof_eviction_ratio = nof_eviction_ratio_;
     config.nof_eviction_high_watermark_ratio =
         nof_eviction_high_watermark_ratio_;
+    config.nof_round_robin = nof_round_robin_;
     config.view_version = view_version_;
     config.client_active_ttl_sec = client_active_ttl_sec_;
     config.client_suspicion_ttl_sec = suspicion_ttl;
@@ -1707,6 +1723,7 @@ struct InProcMasterConfig {
     std::optional<int> http_metrics_port;
     std::optional<int> http_metadata_port;
     std::optional<uint64_t> default_kv_lease_ttl;
+    std::optional<bool> nof_round_robin;
     std::optional<bool> enable_offload;
     std::optional<bool> offload_on_evict;
     std::optional<bool> offload_on_evict_async;
@@ -1729,6 +1746,7 @@ class InProcMasterConfigBuilder {
     std::optional<int> http_metrics_port_ = std::nullopt;
     std::optional<int> http_metadata_port_ = std::nullopt;
     std::optional<uint64_t> default_kv_lease_ttl_ = std::nullopt;
+    std::optional<bool> nof_round_robin_ = std::nullopt;
     std::optional<bool> enable_offload_ = std::nullopt;
     std::optional<bool> offload_on_evict_ = std::nullopt;
     std::optional<bool> offload_on_evict_async_ = std::nullopt;
@@ -1768,6 +1786,11 @@ class InProcMasterConfigBuilder {
 
     InProcMasterConfigBuilder& set_enable_offload(bool enable) {
         enable_offload_ = enable;
+        return *this;
+    }
+
+    InProcMasterConfigBuilder& set_nof_round_robin(bool enabled) {
+        nof_round_robin_ = enabled;
         return *this;
     }
 
@@ -1846,6 +1869,7 @@ inline InProcMasterConfig InProcMasterConfigBuilder::build() const {
     config.http_metrics_port = http_metrics_port_;
     config.http_metadata_port = http_metadata_port_;
     config.default_kv_lease_ttl = default_kv_lease_ttl_;
+    config.nof_round_robin = nof_round_robin_;
     config.enable_offload = enable_offload_;
     config.offload_on_evict = offload_on_evict_;
     config.offload_on_evict_async = offload_on_evict_async_;

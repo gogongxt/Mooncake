@@ -92,6 +92,11 @@ class ResourceTracker {
     std::jthread signal_thread_{};  // joins on destruction
 };
 
+bool ShouldRegisterClientLocalBuffer(size_t local_buffer_size,
+                                     const std::string &protocol,
+                                     size_t global_segment_size,
+                                     bool nof_enabled, bool enable_ssd_offload);
+
 class RealClient : public PyClient {
    public:
     RealClient();

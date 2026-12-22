@@ -1,8 +1,39 @@
 #include "ssd_register_client.h"
 
+#include <arpa/inet.h>
+
+#include <cstdlib>
+
 #include "config/nof_register_config.h"
 
 namespace mooncake {
+
+// Keep the endpoint self-contained for clients on other hosts. RDMA-CM needs
+// the interface scope for IPv6 link-local destinations, while ordinary IPv4,
+// IPv6, and explicitly scoped addresses retain their existing behavior.
+std::string BuildNoFEndpoint(const std::string &nqn, size_t nsid,
+                             const std::string &traddr, size_t trsvcid,
+                             const std::string &transport_type) {
+    in6_addr ipv6{};
+    const size_t scope_pos = traddr.find('%');
+    const std::string address = traddr.substr(0, scope_pos);
+    const bool is_ipv6 = inet_pton(AF_INET6, address.c_str(), &ipv6) == 1;
+    std::string client_traddr = traddr;
+    if (is_ipv6 && IN6_IS_ADDR_LINKLOCAL(&ipv6) &&
+        traddr.find('%') == std::string::npos) {
+        const char *interface = std::getenv("MC_NOF_LINK_LOCAL_IF");
+        if (interface == nullptr || *interface == '\0') {
+            LOG(ERROR) << "IPv6 link-local NoF registration requires "
+                          "MC_NOF_LINK_LOCAL_IF";
+            return {};
+        }
+        client_traddr += "%" + std::string(interface);
+    }
+    return "traddr:" + client_traddr + " trsvcid:" + std::to_string(trsvcid) +
+           " subnqn:" + nqn + " trtype:" + transport_type +
+           (is_ipv6 ? " adrfam:IPv6 ns:" : " adrfam:IPv4 ns:") +
+           std::to_string(nsid);
+}
 
 NoFRegisterClient::NoFRegisterClient()
     : master_client_(generate_uuid(), nullptr) {}
@@ -26,10 +57,9 @@ int NoFRegisterClient::set_register(const std::string &nqn, size_t nsid,
 
     const auto config = NoFRegisterConfig::FromEnvironment();
 
-    std::string te_endpoint =
-        "traddr:" + traddr + " trsvcid:" + std::to_string(trsvcid) +
-        " subnqn:" + nqn + " trtype:" + config.transport_type +
-        " adrfam:IPv4 ns:" + std::to_string(nsid);
+    const auto te_endpoint =
+        BuildNoFEndpoint(nqn, nsid, traddr, trsvcid, config.transport_type);
+    if (te_endpoint.empty()) return OPERATION_FAILED;
 
     NoFSegment segment;
     segment.base = base;
@@ -62,11 +92,9 @@ int NoFRegisterClient::set_unregister_by_endpoint(
 
     const auto config = NoFRegisterConfig::FromEnvironment();
 
-    // Build the te_endpoint string to match registered segments
-    std::string te_endpoint =
-        "traddr:" + traddr + " trsvcid:" + std::to_string(trsvcid) +
-        " subnqn:" + nqn + " trtype:" + config.transport_type +
-        " adrfam:IPv4 ns:" + std::to_string(nsid);
+    const auto te_endpoint =
+        BuildNoFEndpoint(nqn, nsid, traddr, trsvcid, config.transport_type);
+    if (te_endpoint.empty()) return OPERATION_FAILED;
 
     LOG(INFO) << "Built te_endpoint: " << te_endpoint;
 

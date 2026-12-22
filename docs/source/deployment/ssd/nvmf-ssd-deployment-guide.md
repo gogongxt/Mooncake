@@ -327,3 +327,37 @@ extra_config:
 The `MC_NOF_WORKERS`, `MC_NOF_SUBMIT_CHUNK_BYTES` and
 `MC_NOF_INFLIGHT_BYTES_LIMIT` parameters together provide QoS control for SPDK
 NoF I/O.
+
+### Fork: host-memory RDMA tuning
+
+Use a fresh, exclusively assigned range per namespace. Different masters do
+not coordinate raw SSD allocations. Build the master and clients from the same
+revision. This fork reserves whole 4 KiB blocks for NoF objects, while exposing
+logical lengths to callers. Segment bases and sizes must be 4 KiB aligned.
+Do not reuse a legacy allocation map or mix a padded writer with an older
+master: writing the rounded tail could overwrite another object.
+
+- `--nof_round_robin=true` on the master spreads whole objects across eligible
+  segments (default `false`). Mount each namespace once, not once per path.
+- Before client startup, optionally set `MC_NOF_TARGET_ADDRS` and
+  `MC_NOF_SOURCE_ADDRS` to paired, comma-separated RDMA addresses. Every path
+  **must** expose the same subsystem and namespace. Check the target mapping
+  independently; a device may report zero identifiers. Use `%interface` for
+  link-local addresses. Registration can use `MC_NOF_LINK_LOCAL_IF` for an
+  unscoped link-local target. Leave both lists unset for single-path operation.
+  `MC_NOF_MAX_PATHS` limits the list (default all). Restart to change paths.
+- Set `MC_NOF_PADDED_OBJECTS=1` only with this master and 4 KiB namespaces for
+  full-object host reads and writes. Workers stage non-aligned objects and
+  zero the final write tail. Successful reads can retain up to 64 idle DMA
+  buffers or 8 MiB per worker, whichever comes first. Aligned runs still need
+  DMA-registered buffers. This mode is off by default.
+- `MC_NOF_STAGING_ONLY=1` skips Transfer Engine registration of the internal
+  staging pool for clients with NoF enabled, no local segment and no file
+  offload. Leave it off (default) for DRAM or mixed reads. Explicit user
+  buffers still require registration.
+
+For large mixed batches, start with `MC_NOF_WORKERS=8`,
+`MC_NOF_SUBMIT_CHUNK_BYTES=262144` and `MC_NOF_INFLIGHT_BYTES_LIMIT=6553600`.
+The byte budget applies per logical segment and direction across paths.
+For lightly loaded masters, benchmark `MC_STORE_BATCH_GET_FANOUT=2` or `4`
+against the default `1`. Higher values can worsen tail latency under load.

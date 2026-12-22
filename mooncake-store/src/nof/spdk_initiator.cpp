@@ -6,11 +6,14 @@
 
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <cstdlib>
+#include <climits>
 #include <map>
 #include <mutex>
+#include <sstream>
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
@@ -22,6 +25,7 @@
 #include <spdk/nvme.h>
 
 #include "config/spdk_controller_config.h"
+#include "nof/multipath_config.h"
 #include "nof/page_registry.h"
 #include "nof/probe_context_pool.h"
 
@@ -73,8 +77,8 @@ void ApplyCtrlrOptsFromEnv(struct spdk_nvme_ctrlr_opts* opts) {
 // pre-refactor SpdkWrapper was a process singleton whose ctrlrs_mutex
 // serialized them; with per-instance initiators a process-wide lock is
 // needed instead. Held only around the SPDK calls; the lock order is
-// ctrlrs_mutex_ < NvmeCtrlrStateMutex (the destructor takes this lock while
-// holding ctrlrs_mutex_, and no path takes ctrlrs_mutex_ while holding this
+// segments_mutex_ < NvmeCtrlrStateMutex (the destructor takes this lock while
+// holding segments_mutex_, and no path takes segments_mutex_ while holding this
 // one), so a slow probe still cannot stall cache lookups. Leaked to avoid
 // any static destruction-order hazard.
 std::mutex& NvmeCtrlrStateMutex() {
@@ -135,6 +139,33 @@ class SpdkEnvGuard {
         struct spdk_env_opts opts;
         spdk_env_opts_init(&opts);
         opts.name = "mooncake";
+        // These are deployment knobs, not a no-huge compatibility mode. In
+        // particular, env_context can select an isolated hugetlbfs mount with
+        // DPDK's --huge-dir option while retaining the standard SPDK path.
+        const char* core_mask = std::getenv("MC_NOF_CORE_MASK");
+        if (core_mask && *core_mask != '\0') {
+            opts.core_mask = core_mask;
+        }
+        const char* env_context = std::getenv("MC_NOF_ENV_CONTEXT");
+        if (env_context && *env_context != '\0') {
+            // SPDK 23.01.1 declares this as void*, but its DPDK backend reads
+            // the argument string without modifying it. getenv's storage
+            // outlives spdk_env_init.
+            opts.env_context = const_cast<char*>(env_context);
+        }
+        const char* mem_size = std::getenv("MC_NOF_MEM_SIZE");
+        if (mem_size && *mem_size != '\0') {
+            char* end = nullptr;
+            errno = 0;
+            const unsigned long long size = std::strtoull(mem_size, &end, 10);
+            if (errno != 0 || end == mem_size || *end != '\0' || size == 0 ||
+                size > INT_MAX) {
+                LOG(ERROR) << "Invalid MC_NOF_MEM_SIZE: " << mem_size
+                           << "; expected a positive integer in MiB";
+                return;
+            }
+            opts.mem_size = static_cast<int>(size);
+        }
         // Containers without physical-address access (restricted
         // /proc/self/pagemap) cannot run IOVA-as-PA; MC_NOF_IOVA_MODE lets
         // operators opt into "va" there. When unset, SPDK keeps its
@@ -194,7 +225,7 @@ class SpdkEnvGuard {
         // Deliberately leaked (like RegistryMutex): a probe-only initiator
         // never registers memory, so the NofRegistryBundle below is first
         // constructed by its ~Impl backstop during static destruction —
-        // after function-local static objects like this one have been
+        // after function-local static objects like this one have already been
         // destroyed. The bundle's constructor calls Acquire(), which must
         // not touch a destroyed static. Leaking also means the pin below
         // never releases, so spdk_env_fini never runs at all; the OS
@@ -256,22 +287,46 @@ NofRegistryBundle& GetNofRegistryBundle() {
 
 class NofSegmentHandle {
    public:
-    struct spdk_nvme_qpair* qpair;
-    struct spdk_nvme_ns* ns;
+    struct Path {
+        struct spdk_nvme_ctrlr* ctrlr;
+        struct spdk_nvme_qpair* qpair;
+        struct spdk_nvme_ns* ns;
+        std::string target_address;
+        std::string source_address;
+    };
+
+    // A logical Mooncake segment is backed by independent NVMe-oF controllers
+    // when multipath is enabled. Every sub-I/O is kept intact on one qpair.
+    // Task queues can route one handle to more than one worker, while SPDK
+    // qpairs are single-threaded: the same mutex covers submit and polling.
+    std::mutex io_mutex;
+    std::vector<Path> paths;
+    size_t next_path{0};
+    std::vector<uint64_t> submitted_reads;
+    std::vector<uint64_t> submitted_writes;
+    const bool trace_paths = std::getenv("MC_NOF_TRACE_PATHS") != nullptr;
+
+    Path* NextPath() {
+        if (paths.empty()) {
+            return nullptr;
+        }
+        Path* path = &paths[next_path];
+        next_path = (next_path + 1) % paths.size();
+        return path;
+    }
 };
 
 namespace {
 
 struct tr_info {
     struct spdk_nvme_transport_id trid;
-    std::string ctrlr_key;
+    std::string source_address;
     uint32_t ns;
 };
 
 struct ctrlr_info {
     struct spdk_nvme_ctrlr* ctrlr;
-    std::map<uint32_t, std::unique_ptr<NofSegmentHandle>> ns_seg;
-    std::mutex ns_mutex;
+    std::string source_address;
 };
 
 // Process-unique owner tokens for the page registry: unlike an Impl's heap
@@ -297,22 +352,23 @@ class SpdkInitiator::Impl {
         // the qpairs are freed below.
         DrainQuarantinedProbes();
         {
-            std::lock_guard<std::mutex> lock(ctrlrs_mutex_);
+            std::lock_guard<std::mutex> lock(segments_mutex_);
             std::lock_guard<std::mutex> nvme_lock(NvmeCtrlrStateMutex());
-            for (auto& [_, info] : connected_ctrlrs_) {
-                if (info) {
-                    for (auto& [_, seg] : info->ns_seg) {
-                        if (seg && seg->qpair) {
-                            spdk_nvme_ctrlr_free_io_qpair(seg->qpair);
-                        }
-                    }
-                    if (info->ctrlr) {
-                        spdk_nvme_detach(info->ctrlr);
+            for (auto& [_, segment] : segments_) {
+                if (segment->trace_paths) {
+                    for (size_t i = 0; i < segment->paths.size(); ++i) {
+                        LOG(INFO)
+                            << "NoF path I/O summary target="
+                            << segment->paths[i].target_address
+                            << " path_index=" << i
+                            << " read_blocks=" << segment->submitted_reads[i]
+                            << " write_blocks=" << segment->submitted_writes[i];
                     }
                 }
+                CleanupSegment(segment.get());
             }
-            endpoint_handles_.clear();
-            connected_ctrlrs_.clear();
+            endpoints_.clear();
+            segments_.clear();
         }
         {
             std::lock_guard<std::mutex> lock(probe_buffers_mutex_);
@@ -342,110 +398,92 @@ class SpdkInitiator::Impl {
         // whole process, so spdk_env_fini (in ~SpdkEnvGuard) never runs here.
     }
 
-    NofSegmentHandle* OpenSegment(const std::string& tr_str) {
-        {
-            std::lock_guard<std::mutex> lock(ctrlrs_mutex_);
-            auto it = endpoint_handles_.find(tr_str);
-            if (it != endpoint_handles_.end()) {
-                return it->second;
-            }
-        }
+    NofSegmentHandle* OpenSegment(const std::string& tr_str,
+                                  bool use_read_cache = false) {
         if (!EnsureEnv()) {
             return nullptr;
         }
-        tr_info tr;
-        if (ParseTransPortStr(tr_str, &tr) != 0) {
+        if (use_read_cache) {
+            std::lock_guard<std::mutex> lock(segments_mutex_);
+            auto cached = endpoints_.find(tr_str);
+            if (cached != endpoints_.end() &&
+                cached->second.environment.MatchesCurrent()) {
+                return cached->second.handle;
+            }
+        }
+        const auto multipath = NofMultipathConfigFromEnvironment();
+        if (!multipath.valid) {
+            LOG(ERROR) << "Invalid NoF multipath configuration; refusing to "
+                          "connect with reduced RDMA paths";
+            return nullptr;
+        }
+        const auto expanded = ExpandNofTransportAddresses(tr_str, multipath);
+        if (expanded.empty()) {
+            LOG(ERROR) << "NoF transport does not match the configured "
+                          "multipath target list: "
+                       << tr_str;
             return nullptr;
         }
 
-        ctrlr_info* info = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(ctrlrs_mutex_);
-            auto it = connected_ctrlrs_.find(tr.ctrlr_key);
-            if (it != connected_ctrlrs_.end()) {
-                info = it->second.get();
-            }
+        // One transport string identifies one logical segment and therefore
+        // one worker-affinity handle. Controllers and qpairs are expanded
+        // inside that handle rather than registered as additional segments.
+        const std::string segment_key = NofTransportSegmentKey(tr_str);
+        if (segment_key.empty()) {
+            return nullptr;
         }
-        if (!info) {
-            // Connect OUTSIDE the mutex: spdk_nvme_probe may block for
-            // seconds and would stall first-time opens of other endpoints.
-            auto new_info = std::make_unique<ctrlr_info>();
-            if (ConnectController(&tr.trid, new_info.get()) != 0) {
+        std::lock_guard<std::mutex> lock(segments_mutex_);
+        auto existing = segments_.find(segment_key);
+        if (existing != segments_.end()) {
+            return existing->second.get();
+        }
+
+        auto segment = std::make_unique<NofSegmentHandle>();
+        for (size_t i = 0; i < expanded.size(); ++i) {
+            tr_info tr;
+            if (ParseTransPortStr(expanded[i], &tr) != 0) {
+                CleanupFailedSegment(segment.get());
                 return nullptr;
             }
-            bool detach_duplicate = false;
-            {
-                std::lock_guard<std::mutex> lock(ctrlrs_mutex_);
-                auto it = connected_ctrlrs_.find(tr.ctrlr_key);
-                if (it != connected_ctrlrs_.end()) {
-                    // Lost a concurrent first-open race: use the winner;
-                    // detach our duplicate outside the mutex (can block).
-                    info = it->second.get();
-                    detach_duplicate = true;
-                } else {
-                    info = new_info.get();
-                    connected_ctrlrs_[tr.ctrlr_key] = std::move(new_info);
-                }
+            if (i < multipath.source_addresses.size()) {
+                tr.source_address = NofAddressScope(
+                    multipath.source_addresses[i], tr.trid.traddr);
             }
-            if (detach_duplicate) {
-                std::lock_guard<std::mutex> nvme_lock(NvmeCtrlrStateMutex());
-                spdk_nvme_detach(new_info->ctrlr);
-            }
-        }
-
-        NofSegmentHandle* seg_handle = nullptr;
-        {
-            auto& ns_seg = info->ns_seg;
-            std::lock_guard<std::mutex> lock(info->ns_mutex);
-            auto ns_it = ns_seg.find(tr.ns);
-            if (ns_it != ns_seg.end()) {
-                return ns_it->second.get();
-            }
-
-            struct spdk_nvme_ns* ns = nullptr;
-            if (spdk_nvme_ctrlr_is_active_ns(info->ctrlr, tr.ns)) {
-                ns = spdk_nvme_ctrlr_get_ns(info->ctrlr, tr.ns);
-            } else {
-                LOG(ERROR) << "spdk_nvme_ctrlr_is_active_ns failed";
+            if (!ConnectPath(&tr, segment.get())) {
+                CleanupFailedSegment(segment.get());
                 return nullptr;
             }
-
-            struct spdk_nvme_qpair* qpair =
-                spdk_nvme_ctrlr_alloc_io_qpair(info->ctrlr, nullptr, 0);
-            if (!qpair) {
-                LOG(ERROR) << "alloc spdk_nvme_qpair failed";
-                return nullptr;
-            }
-
-            auto new_seg = std::make_unique<NofSegmentHandle>();
-            new_seg->qpair = qpair;
-            new_seg->ns = ns;
-            seg_handle = new_seg.get();
-            ns_seg[tr.ns] = std::move(new_seg);
         }
-        // Index only the spelling that created the handle. Equivalent aliases
-        // still resolve via ns_seg without growing the index.
-        {
-            std::lock_guard<std::mutex> lock(ctrlrs_mutex_);
-            endpoint_handles_.emplace(tr_str, seg_handle);
-        }
-        return seg_handle;
+        NofSegmentHandle* result = segment.get();
+        result->submitted_reads.resize(result->paths.size(), 0);
+        result->submitted_writes.resize(result->paths.size(), 0);
+        segments_[segment_key] = std::move(segment);
+        // Index only the first spelling per connected segment. Arbitrary
+        // equivalent transport strings must not grow the index indefinitely.
+        endpoints_.emplace(tr_str, Endpoint{result, {}});
+        return result;
     }
 
     uint32_t GetBlockSize(const NofSegmentHandle* handle) {
-        if (!handle || !handle->ns) {
+        if (!handle || handle->paths.empty() || !handle->paths.front().ns) {
             return kInvalidBlockSize;
         }
-        return spdk_nvme_ns_get_sector_size(handle->ns);
+        return spdk_nvme_ns_get_sector_size(handle->paths.front().ns);
     }
 
     int SubmitIO(NofSegmentHandle* handle, void* buffer, uint64_t byte_offset,
                  uint64_t byte_length, NofIOOp op, NofIOAdaptor* adaptor) {
-        if (!handle || !buffer || byte_length == 0 || !handle->qpair ||
-            !handle->ns || !adaptor || !adaptor->cb) {
+        if (!handle || !buffer || byte_length == 0 || !adaptor ||
+            !adaptor->cb) {
             return -EINVAL;
         }
-        const uint32_t block_size = spdk_nvme_ns_get_sector_size(handle->ns);
+        std::lock_guard<std::mutex> lock(handle->io_mutex);
+        const size_t path_index = handle->next_path;
+        auto* path = handle->NextPath();
+        if (!path || !path->qpair || !path->ns) {
+            return -EINVAL;
+        }
+        const uint32_t block_size = spdk_nvme_ns_get_sector_size(path->ns);
         // Interface precondition, enforced at submit time.
         if (block_size == 0 || byte_offset % block_size != 0 ||
             byte_length % block_size != 0) {
@@ -459,26 +497,43 @@ class SpdkInitiator::Impl {
         const uint32_t lba_count =
             static_cast<uint32_t>(byte_length / block_size);
         if (op == NofIOOp::kRead) {
-            return spdk_nvme_ns_cmd_read(handle->ns, handle->qpair, buffer, lba,
-                                         lba_count, IOCompleteTrampoline,
-                                         adaptor, 0);
+            const int rc = spdk_nvme_ns_cmd_read(
+                path->ns, path->qpair, buffer, lba, lba_count,
+                IOCompleteTrampoline, adaptor, 0);
+            if (rc == 0) {
+                handle->submitted_reads[path_index] += lba_count;
+            }
+            return rc;
         }
         if (op == NofIOOp::kWrite) {
-            return spdk_nvme_ns_cmd_write(handle->ns, handle->qpair, buffer,
-                                          lba, lba_count, IOCompleteTrampoline,
-                                          adaptor, 0);
+            const int rc = spdk_nvme_ns_cmd_write(
+                path->ns, path->qpair, buffer, lba, lba_count,
+                IOCompleteTrampoline, adaptor, 0);
+            if (rc == 0) {
+                handle->submitted_writes[path_index] += lba_count;
+            }
+            return rc;
         }
         return -EINVAL;
     }
 
     int64_t PollCompletion(NofSegmentHandle* handle, uint32_t max_completions) {
-        if (!handle || !handle->qpair) {
+        if (!handle || handle->paths.empty()) {
             return -EINVAL;
         }
-        // max_completions == 0 means "all pending" (SPDK dialect, kept as an
-        // explicit interface contract).
-        return spdk_nvme_qpair_process_completions(handle->qpair,
-                                                   max_completions);
+        int64_t total = 0;
+        std::lock_guard<std::mutex> lock(handle->io_mutex);
+        for (auto& path : handle->paths) {
+            // max_completions == 0 means "all pending" (SPDK dialect, kept as
+            // an explicit interface contract).
+            const int64_t rc = spdk_nvme_qpair_process_completions(
+                path.qpair, max_completions);
+            if (rc < 0) {
+                return rc;
+            }
+            total += rc;
+        }
+        return total;
     }
 
     ErrorCode RegisterMemory(void* ptr, size_t size) {
@@ -656,43 +711,38 @@ class SpdkInitiator::Impl {
         std::memset(&info->trid, 0, sizeof(info->trid));
         info->ns = 1;
 
-        if (spdk_nvme_transport_id_parse(&info->trid, tr_str.c_str()) != 0) {
+        // SPDK 23.01.1 does not recognize Mooncake's ns:N extension. Its
+        // parser returns on that unknown token without consuming later fields,
+        // so a leading namespace would silently leave traddr empty. Its parse
+        // loop also requires the final value to end at NUL rather than trailing
+        // whitespace. Pass only native fields, preserving %interface scope.
+        std::istringstream tokens(tr_str);
+        std::string native_transport;
+        std::string token;
+        while (tokens >> token) {
+            if (token.rfind("ns:", 0) == 0) {
+                const auto* end = token.data() + token.size();
+                const auto result =
+                    std::from_chars(token.data() + 3, end, info->ns);
+                if (result.ec != std::errc{} || result.ptr != end ||
+                    !info->ns) {
+                    LOG(ERROR) << "Invalid NoF namespace";
+                    return -1;
+                }
+                continue;
+            }
+            if (!native_transport.empty()) {
+                native_transport += ' ';
+            }
+            native_transport += token;
+        }
+        if (spdk_nvme_transport_id_parse(&info->trid,
+                                         native_transport.c_str()) != 0) {
             LOG(ERROR) << "Error parsing transport address";
             return -1;
         }
 
-        std::string ns_prefix = "ns:";
-        size_t ns_pos = tr_str.find(ns_prefix);
-        if (ns_pos != std::string::npos) {
-            size_t ns_start = ns_pos + ns_prefix.length();
-            size_t ns_end = tr_str.find_first_of(" \t", ns_start);
-
-            std::string ns_str;
-            if (ns_end == std::string::npos) {
-                ns_str = tr_str.substr(ns_start);
-            } else {
-                ns_str = tr_str.substr(ns_start, ns_end - ns_start);
-            }
-
-            try {
-                info->ns = std::stoul(ns_str);
-            } catch (const std::exception& e) {
-                LOG(ERROR) << "Failed to parse ns value: " << ns_str
-                           << ", error: " << e.what();
-                return -1;
-            }
-        } else {
-            // ns: is optional (both forms are accepted, e.g. from Python);
-            // info->ns keeps its default of 1.
-            LOG(WARNING) << "No ns field found in transport string, "
-                            "defaulting to ns=1";
-        }
-
-        info->ctrlr_key = std::string(info->trid.traddr) + "|" +
-                          std::string(info->trid.trsvcid) + "|" +
-                          std::string(info->trid.subnqn) + "|" +
-                          std::to_string(static_cast<int>(info->trid.trtype));
-
+        VLOG(1) << "Native NoF transport input=" << native_transport;
         LOG(INFO) << "traddr:" << info->trid.traddr
                   << "trsvcid:" << info->trid.trsvcid << "ns:" << info->ns
                   << "subnqn:" << info->trid.subnqn
@@ -703,28 +753,110 @@ class SpdkInitiator::Impl {
 
     int ConnectController(const struct spdk_nvme_transport_id* trid,
                           ctrlr_info* info) {
-        auto probe_cb = [](void* cb_ctx,
-                           const struct spdk_nvme_transport_id* trid,
-                           struct spdk_nvme_ctrlr_opts* opts) -> bool {
-            ApplyCtrlrOptsFromEnv(opts);
-            LOG(INFO) << "Attaching to " << trid->traddr << " " << trid->subnqn;
-            return true;
-        };
+        struct spdk_nvme_ctrlr_opts opts;
+        spdk_nvme_ctrlr_get_default_ctrlr_opts(&opts, sizeof(opts));
+        ApplyCtrlrOptsFromEnv(&opts);
+        if (!info->source_address.empty()) {
+            if (info->source_address.size() > sizeof(opts.src_addr) - 1) {
+                LOG(ERROR) << "NoF source address is too long";
+                return -1;
+            }
+            std::memcpy(opts.src_addr, info->source_address.c_str(),
+                        info->source_address.size() + 1);
+            // Zero selects an ephemeral RDMA-CM source port while keeping the
+            // explicitly selected source interface/address.
+            std::memcpy(opts.src_svcid, "0", 2);
+        }
+        LOG(INFO) << "Directly connecting to " << trid->traddr << " "
+                  << trid->subnqn
+                  << (info->source_address.empty()
+                          ? ""
+                          : " from " + info->source_address);
 
-        auto attach_cb = [](void* cb_ctx,
-                            const struct spdk_nvme_transport_id* trid,
-                            struct spdk_nvme_ctrlr* ctrlr,
-                            const struct spdk_nvme_ctrlr_opts* opts) {
-            LOG(INFO) << "Attached to " << trid->traddr << " " << trid->subnqn;
-            ctrlr_info* info = (ctrlr_info*)cb_ctx;
-            info->ctrlr = ctrlr;
-        };
-
-        // Serialize probes process-wide (see NvmeCtrlrStateMutex): the
-        // callbacks only set info->ctrlr and log, so nothing here can
-        // re-enter a lock.
+        // A full subsystem NQN selects SPDK's direct-connect path. Each path
+        // uses an independent controller and retains its source-address opts;
+        // do not use discovery, whose records carry canonical link-local
+        // addresses without %interface.
         std::lock_guard<std::mutex> nvme_lock(NvmeCtrlrStateMutex());
-        return spdk_nvme_probe(trid, (void*)info, probe_cb, attach_cb, NULL);
+        info->ctrlr = spdk_nvme_connect(trid, &opts, sizeof(opts));
+        if (info->ctrlr) {
+            LOG(INFO) << "Attached to " << trid->traddr << " " << trid->subnqn;
+            return 0;
+        }
+        return -1;
+    }
+
+    bool ConnectPath(const tr_info* tr, NofSegmentHandle* segment) {
+        ctrlr_info info;
+        info.ctrlr = nullptr;
+        info.source_address = tr->source_address;
+        if (ConnectController(&tr->trid, &info) != 0) {
+            LOG(ERROR) << "Failed to connect NoF path target="
+                       << tr->trid.traddr << " source=" << tr->source_address;
+            return false;
+        }
+
+        struct spdk_nvme_ns* ns = nullptr;
+        if (spdk_nvme_ctrlr_is_active_ns(info.ctrlr, tr->ns)) {
+            ns = spdk_nvme_ctrlr_get_ns(info.ctrlr, tr->ns);
+        } else {
+            LOG(ERROR) << "spdk_nvme_ctrlr_is_active_ns failed for ns="
+                       << tr->ns;
+        }
+        if (ns && !segment->paths.empty()) {
+            auto* first = segment->paths.front().ns;
+            const auto* a = spdk_nvme_ns_get_data(first);
+            const auto* b = spdk_nvme_ns_get_data(ns);
+            if (!a || !b ||
+                spdk_nvme_ns_get_sector_size(first) !=
+                    spdk_nvme_ns_get_sector_size(ns) ||
+                spdk_nvme_ns_get_num_sectors(first) !=
+                    spdk_nvme_ns_get_num_sectors(ns) ||
+                std::memcmp(a->nguid, b->nguid, sizeof(a->nguid)) ||
+                std::memcmp(&a->eui64, &b->eui64, sizeof(a->eui64))) {
+                LOG(ERROR) << "NoF paths disagree on namespace geometry or "
+                              "identity, ns="
+                           << tr->ns;
+                std::lock_guard<std::mutex> nvme_lock(NvmeCtrlrStateMutex());
+                spdk_nvme_detach(info.ctrlr);
+                return false;
+            }
+        }
+        struct spdk_nvme_qpair* qpair =
+            ns ? spdk_nvme_ctrlr_alloc_io_qpair(info.ctrlr, nullptr, 0)
+               : nullptr;
+        if (!qpair) {
+            LOG(ERROR) << "alloc spdk_nvme_qpair failed for target="
+                       << tr->trid.traddr;
+            std::lock_guard<std::mutex> nvme_lock(NvmeCtrlrStateMutex());
+            spdk_nvme_detach(info.ctrlr);
+            return false;
+        }
+        segment->paths.push_back(
+            {info.ctrlr, qpair, ns, tr->trid.traddr, tr->source_address});
+        LOG(INFO) << "NoF path ready ns=" << tr->ns
+                  << " target=" << tr->trid.traddr
+                  << " source=" << tr->source_address
+                  << " path_index=" << segment->paths.size() - 1;
+        return true;
+    }
+
+    void CleanupFailedSegment(NofSegmentHandle* segment) {
+        std::lock_guard<std::mutex> nvme_lock(NvmeCtrlrStateMutex());
+        CleanupSegment(segment);
+    }
+
+    static void CleanupSegment(NofSegmentHandle* segment) {
+        for (auto& path : segment->paths) {
+            if (path.qpair) {
+                spdk_nvme_ctrlr_free_io_qpair(path.qpair);
+                path.qpair = nullptr;
+            }
+            if (path.ctrlr) {
+                spdk_nvme_detach(path.ctrlr);
+                path.ctrlr = nullptr;
+            }
+        }
     }
 
     ProbeBuffer* GetOrCreateProbeBuffer(const std::string& tr_str,
@@ -758,9 +890,9 @@ class SpdkInitiator::Impl {
         return probe_buffer.get();
     }
 
-    // Bounded grace period for timed-out probes at teardown: SPDK requires a
-    // qpair to have no outstanding I/O when freed, and completions are only
-    // processed by polling.
+    // Bounded grace period for timed-out probes at teardown: SPDK requires
+    // a qpair to have no outstanding I/O when freed, and completions are
+    // only processed by polling.
     void DrainQuarantinedProbes() {
         const auto stale = probe_pool_.QuarantinedSnapshot();
         if (stale.empty()) {
@@ -795,11 +927,13 @@ class SpdkInitiator::Impl {
     const uint64_t owner_token_ =
         g_nof_owner_token.fetch_add(1, std::memory_order_relaxed);
     std::mutex env_mutex_;
-    std::map<std::string, std::unique_ptr<ctrlr_info>> connected_ctrlrs_;
-    // Protected by ctrlrs_mutex_. Keys include the namespace, and ns_seg
-    // owns the handles until initiator teardown.
-    std::map<std::string, NofSegmentHandle*> endpoint_handles_;
-    std::mutex ctrlrs_mutex_;
+    std::map<std::string, std::unique_ptr<NofSegmentHandle>> segments_;
+    struct Endpoint {
+        NofSegmentHandle* handle;
+        NofMultipathEnvironment environment;
+    };
+    std::map<std::string, Endpoint> endpoints_;
+    std::mutex segments_mutex_;
     std::map<std::string, std::unique_ptr<ProbeBuffer>> probe_buffers_;
     std::mutex probe_buffers_mutex_;
     NofProbeContextPool probe_pool_;
@@ -814,6 +948,10 @@ SpdkInitiator::~SpdkInitiator() = default;
 
 NofSegmentHandle* SpdkInitiator::OpenSegment(const std::string& tr_str) {
     return impl_->OpenSegment(tr_str);
+}
+
+NofSegmentHandle* SpdkInitiator::OpenReadSegment(const std::string& tr_str) {
+    return impl_->OpenSegment(tr_str, true);
 }
 
 bool SpdkInitiator::ProbeSegment(const std::string& tr_str, uint32_t timeout_ms,

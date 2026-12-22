@@ -61,6 +61,18 @@ void ExpectAllFailed(const std::vector<T> &results, size_t expected_size) {
     }
 }
 
+TEST(RealClientLocalBufferRegistrationTest, NoFOnlyStagingSkipsTeMr) {
+    EXPECT_FALSE(ShouldRegisterClientLocalBuffer(16 * 1024 * 1024, "rdma", 0,
+                                                 true, false));
+    EXPECT_TRUE(ShouldRegisterClientLocalBuffer(16 * 1024 * 1024, "rdma",
+                                                16 * 1024 * 1024, true, false));
+    EXPECT_TRUE(ShouldRegisterClientLocalBuffer(16 * 1024 * 1024, "rdma", 0,
+                                                true, true));
+    EXPECT_TRUE(ShouldRegisterClientLocalBuffer(16 * 1024 * 1024, "rdma", 0,
+                                                false, false));
+    EXPECT_FALSE(ShouldRegisterClientLocalBuffer(0, "rdma", 0, true, false));
+}
+
 TEST_F(RealClientUninitializedTest, BatchPutFromReturnsErrors) {
     ExpectAllFailed(client_->batch_put_from(keys_, buffers_, sizes_),
                     keys_.size());

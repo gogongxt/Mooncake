@@ -1277,6 +1277,81 @@ TEST_F(MasterServiceTest, SoftPinDeadlineCalculationSaturatesAtMaximum) {
 }
 
 #ifdef USE_NOF
+TEST_F(MasterServiceTest, NoFRoundRobinAlternatesWholeObjects) {
+    MasterService service(
+        MasterServiceConfig::builder().set_nof_round_robin(true).build());
+    const UUID client_id = generate_uuid();
+    ASSERT_TRUE(service
+                    .MountNoFSegment(MakeNoFSegment("nof_rr_0", "nof_rr_ep_0"),
+                                     client_id)
+                    .has_value());
+    ASSERT_TRUE(service
+                    .MountNoFSegment(MakeNoFSegment("nof_rr_1", "nof_rr_ep_1"),
+                                     client_id)
+                    .has_value());
+
+    ReplicateConfig config;
+    config.replica_num = 0;
+    config.nof_replica_num = 1;
+    std::vector<std::string> endpoints;
+    for (size_t i = 0; i < 4; ++i) {
+        const std::string key = "nof_rr_page_" + std::to_string(i);
+        auto put =
+            service.PutStart(client_id, key, TenantId::Default(), 4096, config);
+        ASSERT_TRUE(put.has_value());
+        ASSERT_EQ(put->size(), 1u);
+        ASSERT_TRUE(put->front().is_nof_replica());
+        endpoints.push_back(put->front()
+                                .get_nof_descriptor()
+                                .buffer_descriptor.transport_endpoint_);
+        ASSERT_TRUE(service
+                        .PutEnd(client_id, key, TenantId::Default(),
+                                ReplicaType::NOF_SSD)
+                        .has_value());
+    }
+    ASSERT_NE(endpoints[0], endpoints[1]);
+    EXPECT_EQ(endpoints[0], endpoints[2]);
+    EXPECT_EQ(endpoints[1], endpoints[3]);
+}
+
+TEST_F(MasterServiceTest, NoFRoundRobinSkipsFullSegment) {
+    MasterService service(
+        MasterServiceConfig::builder().set_nof_round_robin(true).build());
+    const UUID client_id = generate_uuid();
+    ASSERT_TRUE(
+        service
+            .MountNoFSegment(MakeNoFSegment("nof_rr_small", "nof_rr_small_ep",
+                                            kDefaultSegmentBase, 4096),
+                             client_id)
+            .has_value());
+    ASSERT_TRUE(
+        service
+            .MountNoFSegment(MakeNoFSegment("nof_rr_large", "nof_rr_large_ep"),
+                             client_id)
+            .has_value());
+
+    ReplicateConfig config;
+    config.replica_num = 0;
+    config.nof_replica_num = 1;
+    size_t small_segment_pages = 0;
+    for (size_t i = 0; i < 3; ++i) {
+        const std::string key = "nof_rr_full_page_" + std::to_string(i);
+        auto put =
+            service.PutStart(client_id, key, TenantId::Default(), 4096, config);
+        ASSERT_TRUE(put.has_value());
+        ASSERT_EQ(put->size(), 1u);
+        const auto& endpoint = put->front()
+                                   .get_nof_descriptor()
+                                   .buffer_descriptor.transport_endpoint_;
+        small_segment_pages += endpoint == "nof_rr_small_ep";
+        ASSERT_TRUE(service
+                        .PutEnd(client_id, key, TenantId::Default(),
+                                ReplicaType::NOF_SSD)
+                        .has_value());
+    }
+    EXPECT_EQ(small_segment_pages, 1u);
+}
+
 TEST_F(MasterServiceTest, PutEndAllCompletesMemoryAndNoFReplicas) {
     std::unique_ptr<MasterService> service_(new MasterService());
     [[maybe_unused]] const auto mem_context = PrepareSimpleSegment(*service_);

@@ -3,7 +3,10 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <numeric>
 #include <vector>
+
+#include "client_buffer.h"
 
 #include "master_metric_manager.h"
 
@@ -157,6 +160,99 @@ TEST(RegionDriverTest, InvalidCxlConfigIsReturnedExplicitly) {
     auto drivers = CreateRegionDrivers(config);
     ASSERT_FALSE(drivers.has_value());
     EXPECT_EQ(drivers.error(), ErrorCode::INVALID_PARAMS);
+}
+
+TEST(RegionDriverTest, NoFAllocationsReserveExclusiveBlocks) {
+    auto driver = CreateTestDriver(RegionKind::NOF);
+    ASSERT_NE(driver, nullptr);
+    RegionResourceSpec spec{generate_uuid(), "nof-aligned",         0,
+                            kRegionSize,     "nvmeof://ns-aligned", "nvmeof"};
+    auto opened = driver->Open(spec);
+    ASSERT_TRUE(opened.has_value());
+    auto* candidate = (*opened)->candidate.get();
+
+    // Exact compact-page sizes seen in the DSV4 production integration.
+    const std::vector<size_t> logical_sizes{149760, 17408, 224640, 26112};
+    std::vector<std::unique_ptr<AllocatedBuffer>> buffers;
+    uintptr_t next_address = 0;
+    size_t reserved_total = 0;
+    for (size_t size : logical_sizes) {
+        auto buffer = candidate->Allocate(size);
+        ASSERT_NE(buffer, nullptr);
+        EXPECT_EQ(buffer->size(), size);
+        EXPECT_GE(buffer->reserved_size(), (size + 4095) / 4096 * 4096);
+        EXPECT_EQ(buffer->reserved_size() % 4096, 0u);
+        EXPECT_EQ(reinterpret_cast<uintptr_t>(buffer->data()), next_address);
+        const auto descriptor = buffer->get_descriptor();
+        EXPECT_EQ(descriptor.size_, size);
+        EXPECT_EQ(descriptor.buffer_address_ % 4096, 0u);
+        Replica::Descriptor replica;
+        replica.descriptor_variant = NoFDescriptor{descriptor};
+        EXPECT_EQ(calculate_total_size(replica), size);
+        next_address += buffer->reserved_size();
+        reserved_total += buffer->reserved_size();
+        buffers.push_back(std::move(buffer));
+    }
+    EXPECT_EQ(candidate->Used(), reserved_total);
+    buffers.clear();
+    EXPECT_EQ(candidate->Used(), 0u);
+}
+
+TEST(RegionDriverTest, NoFRestorePreservesPhysicalReservations) {
+    auto driver = CreateTestDriver(RegionKind::NOF);
+    ASSERT_NE(driver, nullptr);
+    RegionResourceSpec spec{generate_uuid(), "nof-restore",         0,
+                            kRegionSize,     "nvmeof://ns-restore", "nvmeof"};
+    auto opened = driver->Open(spec);
+    ASSERT_TRUE(opened.has_value());
+    auto* candidate = (*opened)->candidate.get();
+
+    std::vector<std::unique_ptr<AllocatedBuffer>> original;
+    std::vector<LiveAllocation> allocations;
+    for (size_t size : {149760UL, 17408UL, 224640UL, 26112UL}) {
+        auto buffer = candidate->Allocate(size);
+        ASSERT_NE(buffer, nullptr);
+        allocations.push_back(LiveAllocation{
+            .offset_from_base = reinterpret_cast<uintptr_t>(buffer->data()),
+            .requested_size = size});
+        original.push_back(std::move(buffer));
+    }
+    const size_t used = candidate->Used();
+    original.clear();
+
+    auto restored = ImportOffsetBufferAllocator(
+        "nof-restore-copy", 0, kRegionSize, "nvmeof://ns-restore", "nvmeof",
+        allocations, ReplicaType::NOF_SSD);
+    ASSERT_TRUE(restored.has_value());
+    ASSERT_EQ(restored->buffers.size(), allocations.size());
+    EXPECT_EQ(restored->allocator->size(), used);
+    for (size_t i = 0; i < allocations.size(); ++i) {
+        EXPECT_EQ(reinterpret_cast<uintptr_t>(restored->buffers[i]->data()),
+                  allocations[i].offset_from_base);
+        EXPECT_EQ(restored->buffers[i]->size(), allocations[i].requested_size);
+    }
+    restored->buffers.clear();
+    EXPECT_EQ(restored->allocator->size(), 0u);
+
+    auto legacy = allocations;
+    // Legacy un-padded NoF allocation left the following object at the next
+    // logical byte, producing a non-block-aligned address and gap.
+    legacy[1].offset_from_base = legacy[0].requested_size;
+    EXPECT_FALSE(ImportOffsetBufferAllocator("nof-restore-legacy", 0,
+                                             kRegionSize, "nvmeof://ns-restore",
+                                             "nvmeof", legacy,
+                                             ReplicaType::NOF_SSD)
+                     .has_value());
+}
+
+TEST(RegionDriverTest, NoFRejectsUnalignedNamespaceBase) {
+    auto driver = CreateTestDriver(RegionKind::NOF);
+    ASSERT_NE(driver, nullptr);
+    RegionResourceSpec spec{generate_uuid(), "nof-bad-base",      1,
+                            kRegionSize,     "nvmeof://bad-base", "nvmeof"};
+    auto opened = driver->Open(spec);
+    ASSERT_FALSE(opened.has_value());
+    EXPECT_EQ(opened.error(), ErrorCode::INVALID_PARAMS);
 }
 
 TEST(RegionDriverTest, NoFDriverSupportsZeroBaseAndProducesNoFDescriptors) {

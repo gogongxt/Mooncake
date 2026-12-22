@@ -128,6 +128,12 @@ class AllocatedBuffer {
 
     [[nodiscard]] std::size_t size() const noexcept { return this->size_; }
 
+    // Only NoF passes a padded reservation to the offset allocator. The
+    // descriptor still advertises the unpadded object size.
+    [[nodiscard]] std::size_t reserved_size() const noexcept {
+        return offset_handle_ ? offset_handle_->size() : size_;
+    }
+
     [[nodiscard]] bool isAllocatorValid() const {
         return !allocator_.expired() && segment_lifetime_.isValid();
     }
@@ -436,10 +442,15 @@ std::optional<RestoredCachelibBufferAllocator> ImportCachelibBufferAllocator(
  * strategy, which provides efficient memory allocation with bin-based
  * optimization.
  */
+// NoF allocation is block-granular while the descriptor remains byte-granular.
+size_t NofReservedSize(size_t size, ReplicaType replica_type);
+
 class OffsetBufferAllocator
     : public BufferAllocatorBase,
       public std::enable_shared_from_this<OffsetBufferAllocator> {
    public:
+    static constexpr size_t kNofBlockSize = 4096;
+
     OffsetBufferAllocator(std::string segment_name, size_t base, size_t size,
                           std::string transport_endpoint,
                           std::string transport_protocol,
@@ -480,6 +491,7 @@ class OffsetBufferAllocator
     const size_t total_size_;
     const std::string transport_endpoint_;
     const std::string transport_protocol_;
+    const ReplicaType replica_type_;
 
     // offset allocator implementation
     std::shared_ptr<offset_allocator::OffsetAllocator> offset_allocator_;

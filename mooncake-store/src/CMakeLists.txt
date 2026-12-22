@@ -412,8 +412,9 @@ endif()
 # and mooncake_nof_spdk link it (the latter cannot link mooncake_store — that
 # would be a cycle).
 add_library(
-  mooncake_nof_core STATIC nof/page_registry.cpp nof/probe_context_pool.cpp
-                           config/spdk_controller_config.cpp)
+  mooncake_nof_core STATIC
+  nof/page_registry.cpp nof/probe_context_pool.cpp nof/multipath_config.cpp
+  config/spdk_controller_config.cpp)
 target_include_directories(mooncake_nof_core
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 target_link_libraries(

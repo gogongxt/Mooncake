@@ -1,6 +1,7 @@
 #include "placement/replica_allocator.h"
 
 #include <algorithm>
+#include <atomic>
 #include <unordered_set>
 
 #include "local_ssd/manager.h"
@@ -162,12 +163,40 @@ size_t RandomStartIndex(std::span<const PlacementIndex::Entry* const> entries,
     return start;
 }
 
+class RoundRobinStartIndex final {
+   public:
+    size_t Next(size_t size) noexcept {
+        if (size == 0) return 0;
+        return next_.fetch_add(1, std::memory_order_relaxed) % size;
+    }
+
+   private:
+    std::atomic<size_t> next_{0};
+};
+
+RoundRobinStartIndex& NofRoundRobinStartIndex() {
+    static RoundRobinStartIndex cursor;
+    return cursor;
+}
+
+void AllocateRoundRobinEntries(
+    std::span<const PlacementIndex::Entry* const> active_entries,
+    const ReplicaAllocationRequest& request, PlacementScratch& scratch,
+    std::vector<Replica>& result);
+
 struct RandomRanker final {
     static constexpr bool kRanked = false;
+    static constexpr bool kRoundRobin = false;
+};
+
+struct RoundRobinRanker final {
+    static constexpr bool kRanked = false;
+    static constexpr bool kRoundRobin = true;
 };
 
 struct FreeRatioRanker final {
     static constexpr bool kRanked = true;
+    static constexpr bool kRoundRobin = false;
 
     double Score(const PlacementIndex::Entry* entry) const {
         return GetFreeRatio(*entry);
@@ -176,6 +205,7 @@ struct FreeRatioRanker final {
 
 struct SsdFreeRatioRanker final {
     static constexpr bool kRanked = true;
+    static constexpr bool kRoundRobin = false;
 
     const LocalSSDMetricsView& metrics;
 
@@ -427,6 +457,25 @@ void AllocateRankedEntries(
     }
 }
 
+void AllocateRoundRobinEntries(
+    std::span<const PlacementIndex::Entry* const> active_entries,
+    const ReplicaAllocationRequest& request, PlacementScratch& scratch,
+    std::vector<Replica>& result) {
+    const auto& requirements = request.replicas;
+    const auto& placement = request.placement;
+    const size_t start = NofRoundRobinStartIndex().Next(active_entries.size());
+    for (size_t i = 0;
+         i < active_entries.size() && result.size() < requirements.count; ++i) {
+        const auto* entry = active_entries[(start + i) % active_entries.size()];
+        if (!IsEntryEligibleServing(*entry, placement.fabric_domain) ||
+            scratch.excluded.contains(entry) || scratch.HasUsed(entry)) {
+            continue;
+        }
+        TryAddReplica(entry, requirements, placement.preferred_hca_names,
+                      scratch, result);
+    }
+}
+
 void AllocateFallbackEntries(
     std::span<const PlacementIndex::Entry* const> active_entries,
     const ReplicaAllocationRequest& request, PlacementScratch& scratch,
@@ -491,6 +540,14 @@ tl::expected<std::vector<Replica>, ErrorCode> AllocateWithRanker(
 
     AllocatePreferredEntries(requirements, request.placement, scratch, result);
     if (result.size() == requirements.count) {
+        return result;
+    }
+
+    if constexpr (Ranker::kRoundRobin) {
+        AllocateRoundRobinEntries(active_entries, request, scratch, result);
+        if (result.empty()) {
+            return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+        }
         return result;
     }
 
@@ -694,6 +751,9 @@ ReplicaAllocator<Policy>::Allocate(ScopedPlacementReadAccess& placement,
                                       SsdFreeRatioFirstPlacementPolicy>) {
         return AllocateUsingRanker(placement, request, diagnostics,
                                    SsdFreeRatioRanker{policy_.metrics});
+    } else if constexpr (std::same_as<Policy, RoundRobinPlacementPolicy>) {
+        return AllocateUsingRanker(placement, request, diagnostics,
+                                   RoundRobinRanker{});
     } else {
         return AllocateUsingRanker(placement, request, diagnostics,
                                    RandomRanker{});
@@ -719,6 +779,7 @@ tl::expected<Replica, ErrorCode> ReplicaAllocator<Policy>::AllocateFrom(
 }
 
 template class ReplicaAllocator<RandomPlacementPolicy>;
+template class ReplicaAllocator<RoundRobinPlacementPolicy>;
 template class ReplicaAllocator<FreeRatioFirstPlacementPolicy>;
 template class ReplicaAllocator<SsdFreeRatioFirstPlacementPolicy>;
 template class ReplicaAllocator<PreferredOnlyPlacementPolicy>;

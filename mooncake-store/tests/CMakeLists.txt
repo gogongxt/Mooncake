@@ -293,6 +293,7 @@ add_store_test(transfer_task_test transfer_task_test.cpp)
 add_store_test(nvmeof_initiator_test nvmeof_initiator_test.cpp)
 add_store_test(nof_page_registry_test nof_page_registry_test.cpp)
 add_store_test(nof_probe_context_pool_test nof_probe_context_pool_test.cpp)
+add_store_test(nof_multipath_config_test nof_multipath_config_test.cpp)
 if(USE_TENT)
   target_compile_definitions(transfer_task_test PRIVATE USE_TENT)
   target_link_libraries(transfer_task_test PRIVATE tent)
@@ -401,6 +402,7 @@ add_store_test(real_client_regular_page_register_test
                real_client_regular_page_register_test.cpp)
 add_store_test(real_client_uninitialized_test
                real_client_uninitialized_test.cpp)
+add_store_test(ssd_register_client_test ssd_register_client_test.cpp)
 if(USE_HTTP)
   add_store_test(real_client_auto_port_retry_test
                  real_client_auto_port_retry_test.cpp)

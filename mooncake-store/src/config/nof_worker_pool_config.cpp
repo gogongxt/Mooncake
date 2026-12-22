@@ -10,6 +10,10 @@ namespace mooncake {
 
 NoFWorkerPoolConfig NoFWorkerPoolConfig::FromEnvironment() {
     NoFWorkerPoolConfig config;
+    config.padded_objects = Environ::Process().GetTypedOr(
+        NoFWorkerPoolEnvironmentVariables::MC_NOF_PADDED_OBJECTS, false);
+    config.staging_only = Environ::Process().GetTypedOr(
+        NoFWorkerPoolEnvironmentVariables::MC_NOF_STAGING_ONLY, false);
     const auto raw =
         Environ::Read(NoFWorkerPoolEnvironmentVariables::MC_NOF_WORKERS);
     if (!raw || raw->empty()) {

@@ -65,6 +65,10 @@ class NVMeoFInitiator {
     // Returns a cached, process-unique-per-instance handle for the endpoint,
     // or nullptr on failure. Thread-safe; may be called from any thread.
     virtual NofSegmentHandle* OpenSegment(const std::string& transport_str) = 0;
+    virtual NofSegmentHandle* OpenReadSegment(
+        const std::string& transport_str) {
+        return OpenSegment(transport_str);
+    }
 
     // Synchronous probe: issues a 1-block read and polls until done or
     // timeout. Used by the master heartbeat path only.

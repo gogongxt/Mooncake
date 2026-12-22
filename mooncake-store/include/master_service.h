@@ -2338,6 +2338,7 @@ class MasterService {
     LocalSsdTaskDispatcher local_ssd_task_dispatcher_;
     BufferAllocatorType memory_allocator_type_;
     const AllocationStrategyType allocation_strategy_type_;
+    const bool nof_round_robin_;
     // Non-empty when the master's immutable runtime mode (OpLog, disk replica,
     // or CXL) does not support BatchPiecePutStart.
     std::optional<std::string> piece_put_unsupported_reason_;

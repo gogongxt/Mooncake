@@ -781,6 +781,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
       allocation_strategy_type_(config.enable_cxl
                                     ? AllocationStrategyType::CXL
                                     : config.allocation_strategy_type),
+      nof_round_robin_(config.nof_round_robin),
       put_start_discard_timeout_sec_(config.put_start_discard_timeout_sec),
       put_start_release_timeout_sec_(config.put_start_release_timeout_sec),
       task_manager_(config.task_manager_config),
@@ -5311,6 +5312,10 @@ tl::expected<Replica, ErrorCode> MasterService::AllocateInMemorySegment(
 tl::expected<std::vector<Replica>, ErrorCode>
 MasterService::AllocateNoFReplicas(
     const ReplicaAllocationRequest& request) const {
+    if (nof_round_robin_) {
+        return segment_pool_.AllocateReplicas(request,
+                                              RoundRobinPlacementPolicy{});
+    }
     switch (allocation_strategy_type_) {
         case AllocationStrategyType::FREE_RATIO_FIRST:
             return segment_pool_.AllocateReplicas(

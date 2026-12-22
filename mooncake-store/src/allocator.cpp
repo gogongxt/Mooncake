@@ -315,8 +315,12 @@ CreateBufferAllocator(BufferAllocatorType allocator_type,
             return std::shared_ptr<BufferAllocatorBase>(std::move(*allocator));
         }
         case BufferAllocatorType::OFFSET:
-            // Offset construction has no parameter-dependent throwing path;
-            // metadata allocation failures intentionally follow fail-fast.
+            if (replica_type == ReplicaType::NOF_SSD &&
+                (base % OffsetBufferAllocator::kNofBlockSize != 0 ||
+                 size % OffsetBufferAllocator::kNofBlockSize != 0)) {
+                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            }
+            // Metadata allocation failures intentionally follow fail-fast.
             return std::shared_ptr<BufferAllocatorBase>(
                 std::make_shared<OffsetBufferAllocator>(
                     std::move(segment_name), base, size,
@@ -501,12 +505,18 @@ OffsetBufferAllocator::OffsetBufferAllocator(std::string segment_name,
                                              size_t base, size_t size,
                                              std::string transport_endpoint,
                                              std::string transport_protocol,
-                                             ReplicaType)
+                                             ReplicaType replica_type)
     : segment_name_(segment_name),
       base_(base),
       total_size_(size),
       transport_endpoint_(std::move(transport_endpoint)),
-      transport_protocol_(std::move(transport_protocol)) {
+      transport_protocol_(std::move(transport_protocol)),
+      replica_type_(replica_type) {
+    if (replica_type_ == ReplicaType::NOF_SSD &&
+        (base_ % kNofBlockSize != 0 || total_size_ % kNofBlockSize != 0)) {
+        LOG(ERROR) << "NoF segment base and size must be 4096-byte aligned";
+        return;
+    }
     VLOG(1) << "initializing_offset_buffer_allocator segment_name="
             << segment_name << " base_address=" << reinterpret_cast<void*>(base)
             << " size=" << size;
@@ -542,6 +552,17 @@ OffsetBufferAllocator::OffsetBufferAllocator(std::string segment_name,
 
 OffsetBufferAllocator::~OffsetBufferAllocator() = default;
 
+size_t NofReservedSize(size_t size, ReplicaType replica_type) {
+    if (replica_type != ReplicaType::NOF_SSD) return size;
+    if (size > std::numeric_limits<size_t>::max() -
+                   (OffsetBufferAllocator::kNofBlockSize - 1))
+        return 0;
+    // NoF segments are namespace-relative and have a block-aligned base.
+    // Each allocation owns its padding; its public size stays unchanged.
+    constexpr size_t block_size = OffsetBufferAllocator::kNofBlockSize;
+    return ((size + block_size - 1) / block_size) * block_size;
+}
+
 std::unique_ptr<AllocatedBuffer> OffsetBufferAllocator::allocate(size_t size) {
     if (!offset_allocator_) {
         LOG(ERROR) << "allocator_status=not_initialized";
@@ -549,9 +570,20 @@ std::unique_ptr<AllocatedBuffer> OffsetBufferAllocator::allocate(size_t size) {
     }
 
     std::unique_ptr<AllocatedBuffer> allocated_buffer = nullptr;
+    const size_t requested_size = NofReservedSize(size, replica_type_);
+    const size_t occupied_size =
+        replica_type_ == ReplicaType::NOF_SSD
+            ? offset_allocator_->normalizedAllocationSize(requested_size)
+            : size;
+    if (occupied_size == 0) {
+        VLOG(1) << "allocation_failed size=" << size
+                << " segment=" << segment_name_
+                << " current_size=" << GetUsageBytes();
+        return nullptr;
+    }
     try {
         // Allocate memory using OffsetAllocator
-        auto allocation_handle = offset_allocator_->allocate(size);
+        auto allocation_handle = offset_allocator_->allocate(occupied_size);
         if (!allocation_handle) {
             VLOG(1) << "allocation_failed size=" << size
                     << " segment=" << segment_name_
@@ -567,6 +599,7 @@ std::unique_ptr<AllocatedBuffer> OffsetBufferAllocator::allocate(size_t size) {
         allocated_buffer = std::make_unique<AllocatedBuffer>(
             shared_from_this(), buffer_ptr, size, std::move(allocation_handle));
         VLOG(1) << "allocation_succeeded size=" << size
+                << " reserved_size=" << occupied_size
                 << " segment=" << segment_name_ << " address=" << buffer_ptr;
     } catch (const std::exception& e) {
         LOG(ERROR) << "allocation_exception error=" << e.what();
@@ -576,7 +609,7 @@ std::unique_ptr<AllocatedBuffer> OffsetBufferAllocator::allocate(size_t size) {
         return nullptr;
     }
 
-    RecordAllocation(size);
+    RecordAllocation(occupied_size);
     return allocated_buffer;
 }
 
@@ -584,11 +617,12 @@ void OffsetBufferAllocator::deallocate(AllocatedBuffer* handle) {
     try {
         // The OffsetAllocator handles deallocation automatically through RAII
         // when the OffsetAllocationHandle goes out of scope
-        size_t freed_size = handle->size();
+        size_t freed_size = handle->reserved_size();
         handle->offset_handle_.reset();
         RecordDeallocation(freed_size);
         VLOG(1) << "deallocation_succeeded address=" << handle->data()
-                << " size=" << freed_size << " segment=" << segment_name_;
+                << " size=" << handle->size() << " reserved_size=" << freed_size
+                << " segment=" << segment_name_;
     } catch (const std::exception& e) {
         LOG(ERROR) << "deallocation_exception error=" << e.what();
     } catch (...) {
@@ -627,6 +661,7 @@ std::optional<RestoredOffsetBufferAllocator> ImportOffsetBufferAllocator(
         std::move(segment_name), base, size, std::move(transport_endpoint),
         std::move(transport_protocol), replica_type);
     const auto offset_allocator = allocator->getOffsetAllocator();
+    if (!offset_allocator) return std::nullopt;
 
     std::vector<size_t> order(allocations.size());
     std::iota(order.begin(), order.end(), 0);
@@ -640,6 +675,12 @@ std::optional<RestoredOffsetBufferAllocator> ImportOffsetBufferAllocator(
     size_t cursor = base;
 
     auto fill_gap = [&](size_t gap) {
+        if (replica_type == ReplicaType::NOF_SSD &&
+            gap % OffsetBufferAllocator::kNofBlockSize != 0) {
+            // A legacy NoF layout without exclusive block padding cannot be
+            // reconstructed safely by this allocator.
+            return false;
+        }
         while (gap != 0) {
             size_t low = 1;
             size_t high = gap;
@@ -647,7 +688,8 @@ std::optional<RestoredOffsetBufferAllocator> ImportOffsetBufferAllocator(
             while (low <= high) {
                 const size_t mid = low + (high - low) / 2;
                 const uint64_t normalized =
-                    offset_allocator->normalizedAllocationSize(mid);
+                    offset_allocator->normalizedAllocationSize(
+                        NofReservedSize(mid, replica_type));
                 if (normalized != 0 && normalized <= gap) {
                     request = mid;
                     low = mid + 1;
@@ -658,8 +700,8 @@ std::optional<RestoredOffsetBufferAllocator> ImportOffsetBufferAllocator(
             if (request == 0) {
                 return false;
             }
-            const size_t occupied =
-                offset_allocator->normalizedAllocationSize(request);
+            const size_t occupied = offset_allocator->normalizedAllocationSize(
+                NofReservedSize(request, replica_type));
             if (occupied == 0 || occupied > gap) {
                 return false;
             }
@@ -684,7 +726,7 @@ std::optional<RestoredOffsetBufferAllocator> ImportOffsetBufferAllocator(
             return std::nullopt;
         }
         const uint64_t occupied = offset_allocator->normalizedAllocationSize(
-            allocation.requested_size);
+            NofReservedSize(allocation.requested_size, replica_type));
         if (occupied == 0 || occupied > end - address ||
             !fill_gap(address - cursor)) {
             return std::nullopt;
